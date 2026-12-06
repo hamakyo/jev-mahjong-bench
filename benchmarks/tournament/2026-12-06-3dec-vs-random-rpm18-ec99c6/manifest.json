@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "id": "3dec-vs-random-rpm18-20261206-ec99c6",
+  "date": "2026-12-06",
+  "sourceRunId": "cli-2026-12-06-3dec-vs-random-rpm18",
+  "benchmarkCommit": "640c7c64b654e5784b1616176499c112eb52da52",
+  "configHash": "ec99c6e3a6c6933073e5e621983d91410dad115364d9dedd16e0eca9835570e3",
+  "runType": "tournament",
+  "category": "tournament",
+  "slug": "3dec-vs-random-rpm18",
+  "agents": [
+    "jev",
+    "gemini-decision",
+    "openai-decision",
+    "random"
+  ],
+  "models": [
+    {
+      "id": "jev",
+      "model": "system-one",
+      "provider": "typesafe",
+      "reasoningEffort": "default"
+    },
+    {
+      "id": "gemini-decision",
+      "model": "gemini-decision-1",
+      "provider": "gemini"
+    },
+    {
+      "id": "openai-decision",
+      "model": "gpt-6-luna",
+      "provider": "openai"
+    }
+  ],
+  "configuration": {
+    "seats": [
+      "jev",
+      "gemini-decision",
+      "openai-decision",
+      "random"
+    ],
+    "games": 4,
+    "pairedRuns": 1,
+    "mode": "4p-red-east",
+    "rule": "tenhou",
+    "seed": 42,
+    "seatPolicy": "rotate",
+    "timeoutMs": 60000,
+    "agentRpm": {
+      "gemini-decision": 18
+    }
+  },
+  "rawArtifacts": {
+    "included": false,
+    "policy": "external-release-or-actions-artifact"
+  }
+}

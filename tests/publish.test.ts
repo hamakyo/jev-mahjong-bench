@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { listPublishedBenchmarks, publishBenchmark } from "../src/publish/benchmark.js";
 import { RunStore } from "../src/server/run-store.js";
@@ -111,5 +112,62 @@ describe("benchmark publication", () => {
     await publishBenchmark({ projectRoot: root, store, runId: first.id, category: "providers", slug: "same-run", benchmarkCommit: "a".repeat(40) });
     const second = await completedBenchmark(store);
     await expect(publishBenchmark({ projectRoot: root, store, runId: second.id, category: "providers", slug: "same-run", benchmarkCommit: "a".repeat(40) })).rejects.toThrow("already belongs");
+  });
+
+  it("validates every Git-tracked record under benchmarks/ against schema, retention, and privacy policies", async () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const benchmarksRoot = join(repoRoot, "benchmarks");
+    const allowedConfigKeys = new Set([
+      "agents", "seats", "games", "pairedRuns", "mode", "rule", "seed", "seatPolicy", "timeoutMs",
+      "dataset", "concurrency", "thresholds", "hybridThreshold", "hybridPrimary", "hybridFallback",
+      "models", "pricing", "mortalConfig", "resume", "maxCostUsd", "rpm", "agentRpm",
+    ]);
+    const secretPattern = /(?:\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{10,}|\bAIza[0-9A-Za-z_-]{20,}|\bAKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:OPENAI|GEMINI|TYPESAFE|DEEPSEEK)_API_KEY\b|\bapiKeyEnv\b)/;
+    const localPathPattern = /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)/;
+
+    const categoryDirs = (await readdir(benchmarksRoot, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."));
+    const expectedPaths: string[] = [];
+    for (const category of categoryDirs) {
+      const records = (await readdir(join(benchmarksRoot, category.name), { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."));
+      for (const entry of records) {
+        expectedPaths.push(`benchmarks/${category.name}/${entry.name}`);
+      }
+    }
+
+    const published = await listPublishedBenchmarks(repoRoot);
+    expect(published.length).toBeGreaterThan(0);
+    expect(published.map((item) => item.path).sort()).toEqual(expectedPaths.sort());
+
+    for (const record of published) {
+      const { manifest, summary } = record;
+      const recordDir = join(repoRoot, record.path);
+      const files = (await readdir(recordDir)).sort();
+      expect(files).toEqual(["manifest.json", "report.md", "summary.json"]);
+
+      expect(manifest.schemaVersion).toBe(1);
+      expect(manifest.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(manifest.benchmarkCommit).toMatch(/^[0-9a-f]{40}$/);
+      expect(manifest.configHash).toMatch(/^[0-9a-f]{64}$/);
+      expect(basename(record.path)).toBe(`${manifest.date}-${manifest.slug}-${manifest.configHash.slice(0, 6)}`);
+      expect(manifest.id).toBe(`${manifest.slug}-${manifest.date.replaceAll("-", "")}-${manifest.configHash.slice(0, 6)}`);
+      expect(manifest.rawArtifacts).toEqual({ included: false, policy: "external-release-or-actions-artifact" });
+      for (const key of Object.keys(manifest.configuration)) {
+        expect(allowedConfigKeys.has(key)).toBe(true);
+      }
+
+      expect(summary.schemaVersion).toBe(1);
+      expect(summary.runType).toBe(manifest.runType);
+      for (const forbidden of ["games", "records", "rawDecisions", "decisions"]) {
+        expect(summary).not.toHaveProperty(forbidden);
+      }
+
+      for (const fileName of files) {
+        const content = await readFile(join(recordDir, fileName), "utf8");
+        expect(content).not.toMatch(secretPattern);
+        expect(content).not.toMatch(localPathPattern);
+      }
+    }
   });
 });
