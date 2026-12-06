@@ -16,3 +16,7 @@ models:
   gemini-decision-1:
     inputPer1kTokens: 0.0001
     outputPer1kTokens: 0
+  gpt-6-luna:
+    inputPer1kTokens: 0.0001
+    outputPer1kTokens: 0
+    cacheReadInputPer1kTokens: 0.00001

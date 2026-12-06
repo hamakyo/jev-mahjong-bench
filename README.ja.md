@@ -96,22 +96,35 @@ cp .env.example .env
 set -a && source .env && set +a
 
 pnpm bench -- \
-  --agents jev,gemini-decision,gpt,hybrid,random \
+  --agents jev,gemini-decision,openai-decision,gpt,hybrid,random \
   --hybrid-threshold 0.75 \
+  --pricing pricing.example.yaml \
   --dataset datasets/sample.jsonl \
   --out results/live
 ```
 
-GPTとGemini Decisionsのモデル設定は環境変数で固定できます。
+GPT、OpenAI Decisions、Gemini Decisionsのモデル設定は環境変数で固定できます。
 
 ```bash
 OPENAI_MODEL=gpt-5.6-luna
 OPENAI_REASONING_EFFORT=none
+OPENAI_DECISION_MODEL=gpt-6-luna
+# OPENAI_DECISIONS_BASE_URL=https://api.openai.com/v1
 GEMINI_DECISION_MODEL=gemini-decision-1
 # GEMINI_DECISIONS_BASE_URL=https://generativelanguage.googleapis.com
 ```
 
-`gemini-decision` は Gemini Decisions API（`POST /v1beta/decisions`、`type: "choice"`）を呼び出し、選択結果・各合法手の確率・確信度・`outputTokens: 0` を返します。合法手が1手だけの局面ではAPIを呼ばず即座にその1手を返します。`pricing.example.yaml` には `gemini-decision-1`（入力 $0.10 / 1M tokens・出力 $0）の単価を含めています。
+`gemini-decision` は Gemini Decisions API（`POST /v1beta/decisions`、`type: "choice"`）、`openai-decision` は OpenAI Decisions API（`POST /v1/decisions`、既定モデル `gpt-6-luna`、`type: "choice"`）を呼び出し、選択結果・各合法手の確率・確信度・`outputTokens: 0` を返します。合法手が1手だけの局面ではAPIを呼ばず即座にその1手を返します。`pricing.example.yaml` には `gemini-decision-1`（入力 $0.10 / 1M tokens・出力 $0）と `gpt-6-luna`（入力 $0.10 / 1M tokens・キャッシュ入力 $0.01 / 1M tokens・出力 $0）の単価を含めています。
+
+3社比較（`jev` / `gemini-decision` / `openai-decision`）の例：
+
+```bash
+pnpm bench -- \
+  --agents jev,gemini-decision,openai-decision \
+  --pricing pricing.example.yaml \
+  --dataset datasets/sample.jsonl \
+  --out results/decisions-3way
+```
 
 計測する主な指標は、成功率、合法手率、参照方策との一致率、平均・p50・p95
 レイテンシ、確信度、ECE、Brier score、入力／出力token数です。
@@ -328,18 +341,18 @@ limitなどの恒久的エラーは再試行しません。試行回数、status
 合計は判断metadataに保存します。汎用providerの出力token上限は既定で128ですが、
 model registryの`maxOutputTokens`でmodelごとに変更できます。
 
-## 確信度Hybrid（Jev / Gemini Decisions）
+## 確信度Hybrid（Jev / Gemini Decisions / OpenAI Decisions）
 
-Hybridはまず一次モデル（既定は`jev`、`--hybrid-primary gemini-decision` または `hybrid:gemini-decision@<threshold>` で `gemini-decision` へ切替可能）に判断を依頼します。合法な一次手の確信度が閾値以上なら一次モデルを採用し、確信度の欠落・範囲外・閾値未満・非合法手ではフォールバックモデル（既定はGPT）へ一度だけエスカレーションします。エスカレーション先が失敗した場合は合法な一次手へ明示的にfallbackします。
+Hybridはまず一次モデル（既定は`jev`、`--hybrid-primary gemini-decision|openai-decision` または `hybrid:<primary>@<threshold>` で切替可能）に判断を依頼します。合法な一次手の確信度が閾値以上なら一次モデルを採用し、確信度の欠落・範囲外・閾値未満・非合法手ではフォールバックモデル（既定はGPT）へ一度だけエスカレーションします。エスカレーション先が失敗した場合は合法な一次手へ明示的にfallbackします。
 
 ```bash
 pnpm bench -- \
-  --agents gemini-decision,gpt,hybrid \
-  --hybrid-primary gemini-decision \
+  --agents jev,gemini-decision,openai-decision,gpt,hybrid:openai-decision@0.75 \
+  --hybrid-primary openai-decision \
   --hybrid-threshold 0.75 \
   --pricing pricing.example.yaml \
   --dataset datasets/tenhou-mortal.jsonl \
-  --out results/hybrid-gemini
+  --out results/hybrid-decisions
 ```
 
 ```bash

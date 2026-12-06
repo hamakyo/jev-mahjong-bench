@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgents } from "./agents/registry.js";
 import { DEFAULT_GEMINI_DECISION_MODEL, GeminiDecisionAgent } from "./agents/gemini-decision.js";
+import { DEFAULT_OPENAI_DECISION_MODEL, OpenAiDecisionAgent } from "./agents/openai-decision.js";
 import { GptAgent } from "./agents/gpt.js";
 import { JevAgent } from "./agents/jev.js";
 import { loadMortalConfig } from "./agents/mortal.js";
@@ -104,6 +105,7 @@ async function runBench(argv: string[]): Promise<void> {
     ...agentNames,
     ...(parsedHybrids.length ? [hybridFallbackModel] : []),
     ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision") ? ["gemini-decision"] : []),
+    ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision") ? ["openai-decision"] : []),
   ]);
   const agents = createAgents(agentNames, seed, {
     hybridThreshold,
@@ -154,6 +156,9 @@ async function runBench(argv: string[]): Promise<void> {
       hybridFallbackModel,
       ...(agentNames.includes("gemini-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision")
         ? { geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL }
+        : {}),
+      ...(agentNames.includes("openai-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision")
+        ? { openaiDecisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL }
         : {}),
       ...(pricing ? { pricingSnapshot: pricing } : {}),
     }, referenceLabel, referencePolicies);
@@ -276,10 +281,15 @@ async function runHybridSweep(argv: string[]): Promise<void> {
         model: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
         reasoningEffort: "default",
       }
-      : {
-        model: process.env.TYPESAFE_MODEL ?? "system-one",
-        reasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
-      },
+      : hybridPrimary === "openai-decision"
+        ? {
+          model: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL,
+          reasoningEffort: "default",
+        }
+        : {
+          model: process.env.TYPESAFE_MODEL ?? "system-one",
+          reasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
+        },
     gpt: {
       model: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
       reasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
@@ -304,7 +314,11 @@ async function runHybridSweep(argv: string[]): Promise<void> {
       ...(cost ? { cost } : {}),
     });
   } else {
-    const jev = hybridPrimary === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent();
+    const jev = hybridPrimary === "gemini-decision"
+      ? new GeminiDecisionAgent()
+      : hybridPrimary === "openai-decision"
+        ? new OpenAiDecisionAgent()
+        : new JevAgent();
     const gpt = new GptAgent();
     cache = await collectHybridCalls(samples, { jev, gpt }, { datasetSha256, models });
     result = evaluateHybridThresholds(samples, cache, thresholds, {

@@ -10,6 +10,7 @@ import {
 } from "./hybrid.js";
 import { JevAgent } from "./jev.js";
 import { MortalAgent, type MortalConfig } from "./mortal.js";
+import { OpenAiDecisionAgent } from "./openai-decision.js";
 import { RandomAgent } from "./random.js";
 import { GenericLlmAgent } from "./llm.js";
 import { createModelRegistry, ModelRegistry } from "../providers/registry.js";
@@ -32,7 +33,11 @@ export function createAgents(names: string[], seed: number, options: AgentFactor
     const hybrid = parseHybridAgentSpec(name);
     if (hybrid) {
       const primaryId = hybrid.primary ?? defaultPrimary;
-      const primary = primaryId === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent();
+      const primary = primaryId === "gemini-decision"
+        ? new GeminiDecisionAgent()
+        : primaryId === "openai-decision"
+          ? new OpenAiDecisionAgent()
+          : new JevAgent();
       const fallbackModel = registry.resolve(fallbackModelId);
       const fallback = new GenericLlmAgent(createProvider(fallbackModel), fallbackModel);
       return new HybridAgent(
@@ -44,6 +49,7 @@ export function createAgents(names: string[], seed: number, options: AgentFactor
     }
     if (name === "jev") return new JevAgent();
     if (name === "gemini-decision") return new GeminiDecisionAgent();
+    if (name === "openai-decision") return new OpenAiDecisionAgent();
     if (name === "random") return new RandomAgent(seed);
     if (name === "mortal") {
       if (!options.mortalConfig) throw new Error("Mortal agent requires --mortal-config");
@@ -53,6 +59,6 @@ export function createAgents(names: string[], seed: number, options: AgentFactor
       const model = registry.resolve(name);
       return new GenericLlmAgent(createProvider(model), model, name === "gpt" ? `gpt:${model.model}` : undefined);
     }
-    throw new Error(`Unknown agent "${name}". Expected: jev, gemini-decision, gpt, hybrid, mortal, random, or a registered model ID`);
+    throw new Error(`Unknown agent "${name}". Expected: jev, gemini-decision, openai-decision, gpt, hybrid, mortal, random, or a registered model ID`);
   });
 }

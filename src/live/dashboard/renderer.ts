@@ -24,6 +24,7 @@ export const decisionTableRendererJs = String.raw`
     const providerSource = finalSource === "jev-fallback" || finalSource === "jev"
       ? "jev"
       : finalSource === "gemini-decision-fallback" || finalSource === "gemini-decision"
+        || finalSource === "openai-decision-fallback" || finalSource === "openai-decision"
         ? "primary"
         : finalSource === "gpt"
           ? "gpt"
