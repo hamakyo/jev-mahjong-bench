@@ -13,6 +13,7 @@ import type { ProviderCallRecord } from "../providers/types.js";
 import { canonicalJson } from "../mjai/tiles.js";
 import { createGameAgent, type GameAgentWithMetadata } from "../agents/game.js";
 import { DEFAULT_GEMINI_DECISION_MODEL } from "../agents/gemini-decision.js";
+import { DEFAULT_OPENAI_DECISION_MODEL } from "../agents/openai-decision.js";
 import {
   DEFAULT_HYBRID_PRIMARY,
   DEFAULT_HYBRID_THRESHOLD,
@@ -117,10 +118,14 @@ function hybridTournamentAgents(options: TournamentOptions): HybridTournamentAge
         ? {
           geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
         }
-        : {
-          jevModel: process.env.TYPESAFE_MODEL ?? "system-one",
-          jevReasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
-        }),
+        : primaryId === "openai-decision"
+          ? {
+            openaiDecisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL,
+          }
+          : {
+            jevModel: process.env.TYPESAFE_MODEL ?? "system-one",
+            jevReasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
+          }),
       gptModel: fallbackModel.model,
       gptReasoningEffort: fallbackModel.reasoningEffort ?? "none",
       fallbackModelId,
@@ -390,7 +395,7 @@ function isHybridEscalated(metadata: Record<string, unknown> | undefined): boole
 
 function isJevFallback(metadata: Record<string, unknown> | undefined): boolean {
   const source = hybridMetadata(metadata)?.finalSource;
-  return source === "jev-fallback" || source === "gemini-decision-fallback";
+  return source === "jev-fallback" || source === "gemini-decision-fallback" || source === "openai-decision-fallback";
 }
 
 function emitLive(observer: TournamentObserver | undefined, event: TournamentEvent): void {
@@ -757,6 +762,8 @@ function modelMetadata(options: TournamentOptions, mortalPolicy: Record<string, 
   const hasHybrid = options.seats.some((seat) => isHybridAgentSpec(seat));
   const usesGeminiDecision = options.seats.some((seat) => seat.trim() === "gemini-decision")
     || hybridAgents.some((agent) => agent.primaryId === "gemini-decision");
+  const usesOpenAiDecision = options.seats.some((seat) => seat.trim() === "openai-decision")
+    || hybridAgents.some((agent) => agent.primaryId === "openai-decision");
   const modelIds = [...new Set([
     ...options.seats.filter((seat) => registry.has(seat)),
     ...(hasHybrid ? [options.hybridFallbackModel ?? "gpt"] : []),
@@ -782,6 +789,12 @@ function modelMetadata(options: TournamentOptions, mortalPolicy: Record<string, 
         model: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
       },
     } : {}),
+    ...(usesOpenAiDecision ? {
+      openaiDecision: {
+        provider: "openai",
+        model: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL,
+      },
+    } : {}),
     gpt: {
       model: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
       reasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
@@ -804,6 +817,7 @@ export async function runTournament(options: TournamentOptions, runtime: Tournam
     ...effectiveOptions.seats,
     ...(parsedHybrids.length ? [effectiveOptions.hybridFallbackModel ?? "gpt"] : []),
     ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision") ? ["gemini-decision"] : []),
+    ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision") ? ["openai-decision"] : []),
   ];
   // Resolve IDs and credentials before constructing RiichiEnvBridge in runGame.
   modelRegistry.validateSelected(selectedIds);

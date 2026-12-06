@@ -43,6 +43,6 @@ export type ResolvedModelDefinition = ModelDefinition & {
   fingerprint: string;
 };
 
-export const RESERVED_MODEL_IDS = new Set(["random", "jev", "gemini-decision", "mortal", "gpt", "hybrid"]);
+export const RESERVED_MODEL_IDS = new Set(["random", "jev", "gemini-decision", "openai-decision", "mortal", "gpt", "hybrid"]);
 export const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 

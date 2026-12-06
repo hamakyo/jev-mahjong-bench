@@ -8,18 +8,19 @@ import type {
 import { GeminiDecisionAgent } from "./gemini-decision.js";
 import { GptAgent } from "./gpt.js";
 import { JevAgent } from "./jev.js";
+import { OpenAiDecisionAgent } from "./openai-decision.js";
 import type { MahjongAgent } from "./agent.js";
 import { inspectGameDecisionInput } from "../game/input.js";
 import type { ProviderCallRecord, ProviderRequestError } from "../providers/types.js";
 
 export const DEFAULT_HYBRID_THRESHOLD = 0.75;
-export type HybridPrimaryAgentId = "jev" | "gemini-decision";
+export type HybridPrimaryAgentId = "jev" | "gemini-decision" | "openai-decision";
 export const DEFAULT_HYBRID_PRIMARY: HybridPrimaryAgentId = "jev";
 
 export function validateHybridPrimary(value: string): HybridPrimaryAgentId {
   const normalized = value.trim();
-  if (normalized === "jev" || normalized === "gemini-decision") return normalized;
-  throw new Error(`Invalid hybrid primary "${value}"; expected jev or gemini-decision`);
+  if (normalized === "jev" || normalized === "gemini-decision" || normalized === "openai-decision") return normalized;
+  throw new Error(`Invalid hybrid primary "${value}"; expected jev, gemini-decision, or openai-decision`);
 }
 
 export function hybridAgentId(threshold: number, primaryId: HybridPrimaryAgentId = DEFAULT_HYBRID_PRIMARY): string {
@@ -93,9 +94,11 @@ export type HybridTraceProviderRecord = HybridProviderRecord & {
 export type HybridFinalSource =
   | "jev"
   | "gemini-decision"
+  | "openai-decision"
   | "gpt"
   | "jev-fallback"
   | "gemini-decision-fallback"
+  | "openai-decision-fallback"
   | "error";
 
 export interface HybridTrace {
@@ -466,9 +469,19 @@ export class HybridAgent implements MahjongAgent {
   ) {
     this.threshold = validateHybridThreshold(threshold);
     this.primaryId = primaryId
-      ?? (primary?.id === "gemini-decision" ? "gemini-decision" : DEFAULT_HYBRID_PRIMARY);
+      ?? (primary?.id === "gemini-decision"
+        ? "gemini-decision"
+        : primary?.id === "openai-decision"
+          ? "openai-decision"
+          : DEFAULT_HYBRID_PRIMARY);
     this.id = hybridAgentId(this.threshold, this.primaryId);
-    this.primary = primary ?? (this.primaryId === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent());
+    this.primary = primary ?? (
+      this.primaryId === "gemini-decision"
+        ? new GeminiDecisionAgent()
+        : this.primaryId === "openai-decision"
+          ? new OpenAiDecisionAgent()
+          : new JevAgent()
+    );
     this.gpt = gpt ?? new GptAgent();
   }
 

@@ -255,6 +255,12 @@ export class ModelRegistry {
         }
         continue;
       }
+      if (id === "openai-decision") {
+        if (requireEnvironment && !process.env.OPENAI_API_KEY) {
+          throw new Error(`Environment variable OPENAI_API_KEY is required for model "${id}"`);
+        }
+        continue;
+      }
       const model = this.resolve(id);
       if (!requireEnvironment) continue;
       const required = [model.apiKeyEnv, ...Object.values(model.headers ?? {}).map((header) => header.env)];

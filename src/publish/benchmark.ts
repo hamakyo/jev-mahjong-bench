@@ -144,6 +144,10 @@ function safeModels(run: RunRecord, result: unknown): PublishedModel[] {
   if (run.type === "benchmark" && metadata) {
     const openai = typeof metadata.openaiModel === "string" ? metadata.openaiModel : undefined;
     if (openai) rows.push({ id: "gpt", model: openai, ...(typeof metadata.openaiReasoningEffort === "string" ? { reasoningEffort: metadata.openaiReasoningEffort } : {}) });
+    const geminiDecision = typeof metadata.geminiDecisionModel === "string" ? metadata.geminiDecisionModel : undefined;
+    if (geminiDecision) rows.push({ id: "gemini-decision", model: geminiDecision, provider: "gemini" });
+    const openaiDecision = typeof metadata.openaiDecisionModel === "string" ? metadata.openaiDecisionModel : undefined;
+    if (openaiDecision) rows.push({ id: "openai-decision", model: openaiDecision, provider: "openai" });
   }
   const unique = new Map<string, PublishedModel>();
   for (const row of rows) unique.set(row.id, { ...unique.get(row.id), ...row });

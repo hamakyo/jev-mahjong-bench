@@ -68,7 +68,7 @@ export const webDashboardHtml = `<!doctype html>
             <label><span data-i18n="form.modelsFile">Models file</span><input name="models" placeholder="models.yaml"></label>
             <label><span data-i18n="form.pricingFile">Pricing file</span><input name="pricing" placeholder="pricing.yaml"></label>
             <label><span data-i18n="form.hybridThreshold">Hybrid threshold</span><input name="hybridThreshold" type="number" min="0" max="1" step="0.01" placeholder="0.30"></label>
-            <label><span data-i18n="form.hybridPrimary">Hybrid primary</span><select name="hybridPrimary"><option value="">jev (default)</option><option value="jev">jev</option><option value="gemini-decision">gemini-decision</option></select></label>
+            <label><span data-i18n="form.hybridPrimary">Hybrid primary</span><select name="hybridPrimary"><option value="">jev (default)</option><option value="jev">jev</option><option value="gemini-decision">gemini-decision</option><option value="openai-decision">openai-decision</option></select></label>
             <label><span data-i18n="form.hybridFallback">Hybrid fallback</span><input name="hybridFallback" placeholder="gpt"></label>
             <label><span data-i18n="form.mortalConfig">Mortal config</span><input name="mortalConfig" placeholder="mortal.json"></label>
           </div></details>
