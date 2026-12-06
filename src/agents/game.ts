@@ -1,9 +1,22 @@
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { AgentDecision, GameAction, GameAgent, GameDecisionInput, GameObservation } from "../types.js";
+import type { AgentDecision, GameAction, GameDecisionInput, GameObservation } from "../types.js";
 import type { LiveDecisionDiagnostics } from "../live/events.js";
 import { canonicalJson, mjaiToMpsz } from "../mjai/tiles.js";
-import { inspectGameDecisionInput } from "../game/input.js";
+import type { GameAgentWithMetadata } from "./agent.js";
+import {
+  DecisionGameAgent,
+  diagnosticsForDecision,
+  gameDecisionInputFromObservation,
+  metadataFromError,
+  throwIfAborted,
+} from "./decision-common.js";
+import {
+  createDecisionAgent,
+  createDecisionGameAgent,
+  isDecisionAgentId,
+  listDecisionAgentIds,
+} from "./decision-registry.js";
 import { GptAgent, GptRequestError } from "./gpt.js";
 import { GeminiDecisionAgent } from "./gemini-decision.js";
 import { OpenAiDecisionAgent } from "./openai-decision.js";
@@ -25,13 +38,8 @@ import { createProvider } from "../providers/index.js";
 import { createModelRegistry, type ModelRegistry } from "../providers/registry.js";
 import type { ProviderCallRecord } from "../providers/types.js";
 
-export interface GameAgentWithMetadata extends GameAgent {
-  lastMetadata: Record<string, unknown> | undefined;
-  lastUsage: { inputTokens?: number; outputTokens?: number } | undefined;
-  lastProviderCalls?: ProviderCallRecord[] | undefined;
-  /** Live-only diagnostics; never copied into GameDecisionRecord automatically. */
-  lastDiagnostics?: LiveDecisionDiagnostics | undefined;
-}
+export type { GameAgentWithMetadata } from "./agent.js";
+export { DecisionGameAgent } from "./decision-common.js";
 
 export interface GameAgentFactoryOptions {
   mortalConfig?: MortalConfig;
@@ -39,22 +47,6 @@ export interface GameAgentFactoryOptions {
   hybridPrimary?: HybridPrimaryAgentId;
   hybridFallbackModel?: string;
   modelRegistry?: ModelRegistry;
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    const error = new Error("agent call aborted");
-    error.name = "AbortError";
-    throw error;
-  }
-}
-
-function metadataFromError(error: unknown): Record<string, unknown> | undefined {
-  if (!error || typeof error !== "object" || Array.isArray(error)) return undefined;
-  const metadata = (error as { metadata?: unknown }).metadata;
-  return metadata && typeof metadata === "object" && !Array.isArray(metadata)
-    ? metadata as Record<string, unknown>
-    : undefined;
 }
 
 function numberValue(value: unknown): number | undefined {
@@ -65,17 +57,6 @@ function objectValue(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined;
-}
-
-function diagnosticsForDecision(
-  decision: { confidence?: number; probabilities?: Record<string, number>; metadata?: Record<string, unknown> },
-): LiveDecisionDiagnostics {
-  const confidence = numberValue(decision.confidence);
-  return {
-    ...(confidence !== undefined ? { confidence } : {}),
-    ...(decision.probabilities ? { probabilities: { ...decision.probabilities } } : {}),
-    ...(decision.metadata ? { providerMetadata: structuredClone(decision.metadata) } : {}),
-  };
 }
 
 function hybridDiagnostics(metadata: Record<string, unknown> | undefined, decision?: {
@@ -160,134 +141,25 @@ export class RandomGameAgent implements GameAgentWithMetadata {
 }
 
 export function gameDecisionInput(observation: GameObservation): GameDecisionInput {
-  const input: GameDecisionInput = {
-    id: `${observation.gameId}/${observation.turnIndex}/${observation.player}`,
-    state: observation.state,
-    legalActions: observation.legalActions,
-  };
-  inspectGameDecisionInput(input);
-  return input;
+  return gameDecisionInputFromObservation(observation);
 }
 
-export class JevGameAgent implements GameAgentWithMetadata {
-  readonly id = "jev";
-  private readonly agent = new JevAgent();
-  private generation = 0;
-  lastMetadata: Record<string, unknown> | undefined;
-  lastUsage: { inputTokens?: number; outputTokens?: number } | undefined;
-  lastDiagnostics: LiveDecisionDiagnostics | undefined;
-
-  async act(observation: GameObservation, signal?: AbortSignal): Promise<string> {
-    throwIfAborted(signal);
-    const generation = this.generation;
-    const decision = await this.agent.decideGame(gameDecisionInput(observation), signal);
-    throwIfAborted(signal);
-    if (generation !== this.generation) {
-      const error = new Error("agent call aborted");
-      error.name = "AbortError";
-      throw error;
-    }
-    this.lastMetadata = { provider: "typesafe", ...(decision.metadata ?? {}) };
-    this.lastUsage = decision.usage;
-    this.lastDiagnostics = diagnosticsForDecision(decision);
-    return decision.action;
+export class JevGameAgent extends DecisionGameAgent<JevAgent> {
+  constructor(agent?: JevAgent) {
+    super(agent ?? new JevAgent(), "jev");
   }
-
-  cancel(): void { this.generation += 1; }
-
-  async close(): Promise<void> { this.cancel(); }
 }
 
-export class GeminiDecisionGameAgent implements GameAgentWithMetadata {
-  readonly id = "gemini-decision";
-  private readonly agent: GeminiDecisionAgent;
-  private readonly controllers = new Set<AbortController>();
-  lastMetadata: Record<string, unknown> | undefined;
-  lastUsage: { inputTokens?: number; outputTokens?: number } | undefined;
-  lastProviderCalls: ProviderCallRecord[] | undefined;
-  lastDiagnostics: LiveDecisionDiagnostics | undefined;
-
+export class GeminiDecisionGameAgent extends DecisionGameAgent<GeminiDecisionAgent> {
   constructor(agent?: GeminiDecisionAgent) {
-    this.agent = agent ?? new GeminiDecisionAgent();
+    super(agent ?? new GeminiDecisionAgent(), "gemini-decision");
   }
-
-  async act(observation: GameObservation, signal?: AbortSignal): Promise<string> {
-    throwIfAborted(signal);
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    signal?.addEventListener("abort", abort, { once: true });
-    this.controllers.add(controller);
-    try {
-      const decision = await this.agent.decideGame(gameDecisionInput(observation), controller.signal);
-      throwIfAborted(signal);
-      throwIfAborted(controller.signal);
-      this.lastMetadata = decision.metadata;
-      this.lastUsage = decision.usage;
-      this.lastProviderCalls = decision.providerCalls?.map((call) => structuredClone(call));
-      this.lastDiagnostics = diagnosticsForDecision(decision);
-      return decision.action;
-    } catch (error) {
-      this.lastMetadata = metadataFromError(error);
-      this.lastProviderCalls = this.agent.lastProviderCalls?.map((call) => structuredClone(call));
-      if (this.lastMetadata) this.lastDiagnostics = { providerMetadata: structuredClone(this.lastMetadata) };
-      throw error;
-    } finally {
-      signal?.removeEventListener("abort", abort);
-      this.controllers.delete(controller);
-    }
-  }
-
-  cancel(): void {
-    for (const controller of this.controllers) controller.abort();
-  }
-
-  async close(): Promise<void> { this.cancel(); }
 }
 
-export class OpenAiDecisionGameAgent implements GameAgentWithMetadata {
-  readonly id = "openai-decision";
-  private readonly agent: OpenAiDecisionAgent;
-  private readonly controllers = new Set<AbortController>();
-  lastMetadata: Record<string, unknown> | undefined;
-  lastUsage: { inputTokens?: number; outputTokens?: number } | undefined;
-  lastProviderCalls: ProviderCallRecord[] | undefined;
-  lastDiagnostics: LiveDecisionDiagnostics | undefined;
-
+export class OpenAiDecisionGameAgent extends DecisionGameAgent<OpenAiDecisionAgent> {
   constructor(agent?: OpenAiDecisionAgent) {
-    this.agent = agent ?? new OpenAiDecisionAgent();
+    super(agent ?? new OpenAiDecisionAgent(), "openai-decision");
   }
-
-  async act(observation: GameObservation, signal?: AbortSignal): Promise<string> {
-    throwIfAborted(signal);
-    const controller = new AbortController();
-    const abort = () => controller.abort();
-    signal?.addEventListener("abort", abort, { once: true });
-    this.controllers.add(controller);
-    try {
-      const decision = await this.agent.decideGame(gameDecisionInput(observation), controller.signal);
-      throwIfAborted(signal);
-      throwIfAborted(controller.signal);
-      this.lastMetadata = decision.metadata;
-      this.lastUsage = decision.usage;
-      this.lastProviderCalls = decision.providerCalls?.map((call) => structuredClone(call));
-      this.lastDiagnostics = diagnosticsForDecision(decision);
-      return decision.action;
-    } catch (error) {
-      this.lastMetadata = metadataFromError(error);
-      this.lastProviderCalls = this.agent.lastProviderCalls?.map((call) => structuredClone(call));
-      if (this.lastMetadata) this.lastDiagnostics = { providerMetadata: structuredClone(this.lastMetadata) };
-      throw error;
-    } finally {
-      signal?.removeEventListener("abort", abort);
-      this.controllers.delete(controller);
-    }
-  }
-
-  cancel(): void {
-    for (const controller of this.controllers) controller.abort();
-  }
-
-  async close(): Promise<void> { this.cancel(); }
 }
 
 export class GptGameAgent implements GameAgentWithMetadata {
@@ -360,13 +232,7 @@ export class HybridGameAgent implements GameAgentWithMetadata {
   ) {
     this.threshold = validateHybridThreshold(threshold);
     this.primaryId = primaryId;
-    this.primary = primary ?? (
-      primaryId === "gemini-decision"
-        ? new GeminiDecisionAgent()
-        : primaryId === "openai-decision"
-          ? new OpenAiDecisionAgent()
-          : new JevAgent()
-    );
+    this.primary = primary ?? createDecisionAgent(primaryId);
     this.gpt = fallback;
     this.id = hybridAgentId(this.threshold, this.primaryId);
   }
@@ -690,11 +556,7 @@ export function createGameAgent(name: string, seed: number, options: GameAgentFa
       ?? (options.hybridPrimary ? validateHybridPrimary(options.hybridPrimary) : DEFAULT_HYBRID_PRIMARY);
     const fallbackModel = registry.resolve(options.hybridFallbackModel ?? "gpt");
     const fallback = new GenericLlmGameAgent(createProvider(fallbackModel), fallbackModel);
-    const primary = primaryId === "gemini-decision"
-      ? new GeminiDecisionAgent()
-      : primaryId === "openai-decision"
-        ? new OpenAiDecisionAgent()
-        : new JevAgent();
+    const primary = createDecisionAgent(primaryId);
     return new HybridGameAgent(
       hybrid.threshold ?? options.hybridThreshold ?? DEFAULT_HYBRID_THRESHOLD,
       fallback,
@@ -703,9 +565,7 @@ export function createGameAgent(name: string, seed: number, options: GameAgentFa
     );
   }
   if (normalized === "random") return new RandomGameAgent(seed);
-  if (normalized === "jev") return new JevGameAgent();
-  if (normalized === "gemini-decision") return new GeminiDecisionGameAgent();
-  if (normalized === "openai-decision") return new OpenAiDecisionGameAgent();
+  if (isDecisionAgentId(normalized)) return createDecisionGameAgent(normalized);
   if (normalized === "mortal") {
     if (!options.mortalConfig) throw new Error("Mortal game agent requires --mortal-config");
     return new MortalGameAgent(options.mortalConfig);
@@ -714,5 +574,7 @@ export function createGameAgent(name: string, seed: number, options: GameAgentFa
     const model = registry.resolve(normalized);
     return new GenericLlmGameAgent(createProvider(model), model, normalized === "gpt" ? `gpt:${model.model}` : undefined);
   }
-  throw new Error(`Unknown game agent "${name}". Expected: jev, gemini-decision, openai-decision, gpt, hybrid, mortal, random, or a registered model ID`);
+  throw new Error(
+    `Unknown game agent "${name}". Expected: ${listDecisionAgentIds().join(", ")}, gpt, hybrid, mortal, random, or a registered model ID`,
+  );
 }

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve as resolvePath } from "node:path";
 import { parseDocument } from "yaml";
 import { canonicalJson } from "../mjai/tiles.js";
+import { getDecisionAgent, isDecisionAgentId } from "../agents/decision-registry.js";
 import { isHybridAgentSpec } from "../agents/hybrid.js";
 import {
   ENV_NAME_RE,
@@ -70,7 +71,7 @@ function rejectUnknown(raw: Record<string, unknown>, allowed: Set<string>, label
 
 function parseDefinition(id: string, value: unknown, label = `models.${id}`): ModelDefinition {
   if (!MODEL_ID_RE.test(id)) throw new Error(`${label} has an invalid model ID`);
-  if (RESERVED_MODEL_IDS.has(id)) throw new Error(`${label} uses reserved model ID "${id}"`);
+  if (RESERVED_MODEL_IDS.has(id) || isDecisionAgentId(id)) throw new Error(`${label} uses reserved model ID "${id}"`);
   const raw = object(value, label);
   rejectUnknown(raw, new Set([...ALLOWED_COMMON, "requestMode"]), label);
   const provider = string(raw.provider, `${label}.provider`);
@@ -126,7 +127,7 @@ function validateDefinition(definition: ModelDefinition, label = `models.${defin
   if (typeof definition.id !== "string" || !MODEL_ID_RE.test(definition.id)) {
     throw new Error(`${label} has an invalid model ID`);
   }
-  if (!allowReserved && RESERVED_MODEL_IDS.has(definition.id)) throw new Error(`${label} uses reserved model ID "${definition.id}"`);
+  if (!allowReserved && (RESERVED_MODEL_IDS.has(definition.id) || isDecisionAgentId(definition.id))) throw new Error(`${label} uses reserved model ID "${definition.id}"`);
   if (definition.provider !== "openai" && definition.provider !== "anthropic" && definition.provider !== "openai-compatible") {
     throw new Error(`${label}.provider is invalid`);
   }
@@ -248,16 +249,11 @@ export class ModelRegistry {
 
   validateSelected(ids: readonly string[], requireEnvironment = true): void {
     for (const id of ids) {
-      if (id === "jev" || id === "mortal" || id === "random" || isHybridAgentSpec(id)) continue;
-      if (id === "gemini-decision") {
-        if (requireEnvironment && !process.env.GEMINI_API_KEY) {
-          throw new Error(`Environment variable GEMINI_API_KEY is required for model "${id}"`);
-        }
-        continue;
-      }
-      if (id === "openai-decision") {
-        if (requireEnvironment && !process.env.OPENAI_API_KEY) {
-          throw new Error(`Environment variable OPENAI_API_KEY is required for model "${id}"`);
+      if (id === "mortal" || id === "random" || isHybridAgentSpec(id)) continue;
+      const decisionAgent = getDecisionAgent(id);
+      if (decisionAgent) {
+        if (requireEnvironment && !decisionAgent.isConfigured()) {
+          throw new Error(`Environment variable ${decisionAgent.apiKeyEnvVar} is required for model "${id}"`);
         }
         continue;
       }

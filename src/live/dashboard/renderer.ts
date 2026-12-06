@@ -23,11 +23,10 @@ export const decisionTableRendererJs = String.raw`
     const finalSource = typeof diagnostics.hybridTrace?.finalSource === "string" ? diagnostics.hybridTrace.finalSource : undefined;
     const providerSource = finalSource === "jev-fallback" || finalSource === "jev"
       ? "jev"
-      : finalSource === "gemini-decision-fallback" || finalSource === "gemini-decision"
-        || finalSource === "openai-decision-fallback" || finalSource === "openai-decision"
-        ? "primary"
-        : finalSource === "gpt"
-          ? "gpt"
+      : finalSource === "gpt"
+        ? "gpt"
+        : finalSource && finalSource !== "error" && finalSource !== "pending" && finalSource !== "unknown"
+          ? "primary"
           : undefined;
     const sourceRecord = providerSource && diagnosticProviderMetadata[providerSource] && typeof diagnosticProviderMetadata[providerSource] === "object" ? diagnosticProviderMetadata[providerSource] : undefined;
     const sourceMetadata = sourceRecord?.metadata && typeof sourceRecord.metadata === "object" && !Array.isArray(sourceRecord.metadata) ? sourceRecord.metadata : sourceRecord;

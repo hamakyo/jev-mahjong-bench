@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { listDecisionAgents } from "../agents/decision-registry.js";
 import type { RunRecord, RunStore, RunType } from "../server/run-store.js";
 
 const execFileAsync = promisify(execFile);
@@ -145,10 +146,19 @@ function safeModels(run: RunRecord, result: unknown): PublishedModel[] {
   if (run.type === "benchmark" && metadata) {
     const openai = typeof metadata.openaiModel === "string" ? metadata.openaiModel : undefined;
     if (openai) rows.push({ id: "gpt", model: openai, ...(typeof metadata.openaiReasoningEffort === "string" ? { reasoningEffort: metadata.openaiReasoningEffort } : {}) });
-    const geminiDecision = typeof metadata.geminiDecisionModel === "string" ? metadata.geminiDecisionModel : undefined;
-    if (geminiDecision) rows.push({ id: "gemini-decision", model: geminiDecision, provider: "gemini" });
-    const openaiDecision = typeof metadata.openaiDecisionModel === "string" ? metadata.openaiDecisionModel : undefined;
-    if (openaiDecision) rows.push({ id: "openai-decision", model: openaiDecision, provider: "openai" });
+    const decisionModels = record(metadata.decisionModels);
+    if (decisionModels) {
+      for (const [id, value] of Object.entries(decisionModels)) {
+        const row = modelRow(value, id);
+        if (row) rows.push(row);
+      }
+    }
+    for (const descriptor of listDecisionAgents()) {
+      const value = metadata[descriptor.benchmarkMetadataModelKey];
+      if (typeof value === "string" && value.trim()) {
+        rows.push({ id: descriptor.id, model: value.trim(), provider: descriptor.provider });
+      }
+    }
   }
   const unique = new Map<string, PublishedModel>();
   for (const row of rows) unique.set(row.id, { ...unique.get(row.id), ...row });

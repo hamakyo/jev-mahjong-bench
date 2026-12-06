@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { canonicalJson } from "../mjai/tiles.js";
 import type { DecisionRecord } from "../types.js";
-import type { NormalizedUsage, ProviderCallRecord } from "./types.js";
+import type { InputTokenAccounting, NormalizedUsage, ProviderCallRecord } from "./types.js";
 
 export interface ModelPricing {
   inputPer1kTokens?: number;
@@ -110,17 +110,38 @@ function per1k(price: ModelPricing, field: "input" | "output" | "cacheRead" | "c
   return million === undefined ? undefined : million / 1_000;
 }
 
+/**
+ * Compatibility fallback ONLY for legacy records that omit both
+ * `usage.uncachedInputTokens` and `usage.inputTokenAccounting`.
+ * All current providers populate both fields explicitly so new providers
+ * never need entries here.
+ */
+const LEGACY_PROVIDER_INPUT_ACCOUNTING: Readonly<Record<string, InputTokenAccounting>> = {
+  openai: "inclusive",
+  "openai-compatible": "inclusive",
+};
+
+export function resolveUncachedInputTokens(
+  usage: NormalizedUsage,
+  fallbackAccounting: InputTokenAccounting = "exclusive",
+): number | undefined {
+  if (usage.uncachedInputTokens !== undefined) return usage.uncachedInputTokens;
+  if (usage.inputTokens === undefined) return undefined;
+  const accounting = usage.inputTokenAccounting ?? fallbackAccounting;
+  if (accounting === "inclusive") {
+    return Math.max(0, usage.inputTokens - (usage.cachedInputTokens ?? 0) - (usage.cacheCreationInputTokens ?? 0));
+  }
+  return usage.inputTokens;
+}
+
 function priceForUsage(
   usage: NormalizedUsage,
   price: ModelPricing,
-  providerId?: string,
+  fallbackAccounting: InputTokenAccounting = "exclusive",
 ): number | undefined {
   const inputPrice = per1k(price, "input");
   const outputPrice = per1k(price, "output");
-  const uncachedInputTokens = usage.uncachedInputTokens
-    ?? ((providerId === "openai" || providerId === "openai-compatible") && usage.inputTokens !== undefined
-      ? Math.max(0, usage.inputTokens - (usage.cachedInputTokens ?? 0) - (usage.cacheCreationInputTokens ?? 0))
-      : usage.inputTokens);
+  const uncachedInputTokens = resolveUncachedInputTokens(usage, fallbackAccounting);
   if (uncachedInputTokens !== undefined && inputPrice === undefined) return undefined;
   if (usage.outputTokens !== undefined && outputPrice === undefined) return undefined;
   const cacheReadPrice = per1k(price, "cacheRead");
@@ -128,7 +149,9 @@ function priceForUsage(
   if (usage.cachedInputTokens !== undefined && cacheReadPrice === undefined) return undefined;
   if (usage.cacheCreationInputTokens !== undefined && cacheCreationPrice === undefined) return undefined;
   // Providers such as Anthropic report base input, cache reads, and cache
-  // writes as independent counters. Never subtract one from another.
+  // writes as independent counters ("exclusive"), whereas others include cache
+  // counters in inputTokens ("inclusive"). `resolveUncachedInputTokens` handles
+  // both via `usage.uncachedInputTokens` and `usage.inputTokenAccounting`.
   const inputCost = (uncachedInputTokens ?? 0) * (inputPrice ?? 0) / 1_000;
   const cacheReadCost = (usage.cachedInputTokens ?? 0) * (cacheReadPrice ?? 0) / 1_000;
   const cacheCreationCost = (usage.cacheCreationInputTokens ?? 0) * (cacheCreationPrice ?? 0) / 1_000;
@@ -138,7 +161,8 @@ function priceForUsage(
 
 function priceForCall(call: ProviderCallRecord, price: ModelPricing): number | undefined {
   if (!call.usage) return undefined;
-  return priceForUsage(call.usage, price, call.providerId);
+  const fallbackAccounting = LEGACY_PROVIDER_INPUT_ACCOUNTING[call.providerId] ?? "exclusive";
+  return priceForUsage(call.usage, price, fallbackAccounting);
 }
 
 export function findModelPricing(

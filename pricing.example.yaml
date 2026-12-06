@@ -20,3 +20,9 @@ models:
     inputPer1kTokens: 0.0001
     outputPer1kTokens: 0
     cacheReadInputPer1kTokens: 0.00001
+  # Optional: add your contracted TypeSafe AI / Jev rates under key "jev"
+  # (matches providerId="jev", modelId="jev") to enable costPerDecisionUsd
+  # and --max-cost-usd budget guarding for Jev runs.
+  # jev:
+  #   inputPer1kTokens: 0.0001
+  #   outputPer1kTokens: 0.0001

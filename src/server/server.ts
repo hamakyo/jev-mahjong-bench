@@ -2,10 +2,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createHash } from "node:crypto";
 import { access, readFile, readdir, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { DEFAULT_GEMINI_DECISION_MODEL, GEMINI_DECISION_AGENT_ID } from "../agents/gemini-decision.js";
-import { DEFAULT_OPENAI_DECISION_MODEL, OPENAI_DECISION_AGENT_ID } from "../agents/openai-decision.js";
+import { decisionAgentWebCatalogEntries } from "../agents/decision-registry.js";
 import { datasetStats, validateDataset } from "../benchmark/dataset-tools.js";
-import { canonicalJson } from "../mjai/tiles.js";
 import { createModelRegistry, loadModelRegistry } from "../providers/registry.js";
 import { listPublishedBenchmarks, publishBenchmark } from "../publish/benchmark.js";
 import { webDashboardCss, webDashboardHtml, webDashboardJs } from "./dashboard.js";
@@ -94,32 +92,7 @@ async function models(projectRoot: string): Promise<Record<string, unknown>> {
   const source = (await Promise.all(candidates.map(async (name) => ({ name, found: await exists(join(projectRoot, name)) }))))
     .find(({ found }) => found)?.name;
   const registry = source ? await loadModelRegistry(join(projectRoot, source)) : createModelRegistry();
-  const geminiModel = process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL;
-  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
-  const geminiEntry = {
-    id: GEMINI_DECISION_AGENT_ID,
-    provider: "gemini",
-    model: geminiModel,
-    configured: geminiConfigured,
-    availability: geminiConfigured ? "available" : "missing-credentials",
-    adapter: "decisions",
-    fingerprint: createHash("sha256")
-      .update(canonicalJson({ id: GEMINI_DECISION_AGENT_ID, provider: "gemini", model: geminiModel }), "utf8")
-      .digest("hex"),
-  };
-  const openAiDecisionModel = process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL;
-  const openAiDecisionConfigured = Boolean(process.env.OPENAI_API_KEY?.trim());
-  const openAiDecisionEntry = {
-    id: OPENAI_DECISION_AGENT_ID,
-    provider: "openai",
-    model: openAiDecisionModel,
-    configured: openAiDecisionConfigured,
-    availability: openAiDecisionConfigured ? "available" : "missing-credentials",
-    adapter: "decisions",
-    fingerprint: createHash("sha256")
-      .update(canonicalJson({ id: OPENAI_DECISION_AGENT_ID, provider: "openai", model: openAiDecisionModel }), "utf8")
-      .digest("hex"),
-  };
+  const decisionEntries = decisionAgentWebCatalogEntries();
   return {
     registryHash: registry.hash,
     source: source ?? "built-in",
@@ -140,8 +113,7 @@ async function models(projectRoot: string): Promise<Record<string, unknown>> {
           fingerprint: model.fingerprint,
         };
       }),
-      geminiEntry,
-      openAiDecisionEntry,
+      ...decisionEntries,
     ],
   };
 }
