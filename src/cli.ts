@@ -19,9 +19,9 @@ import {
   writeHybridSweep,
 } from "./benchmark/hybrid-sweep.js";
 import { addMortalReferences } from "./benchmark/reference-mortal.js";
-import { summarize } from "./benchmark/metrics.js";
-import { writeReport, type ReferencePolicyCount } from "./benchmark/report.js";
-import { runAgent } from "./benchmark/run.js";
+import { validateMaxCostUsd } from "./benchmark/budget.js";
+import { parseAgentRpm, validateRpm } from "./benchmark/rate-limit.js";
+import { runBenchmark } from "./benchmark/run.js";
 import {
   DEFAULT_HYBRID_PRIMARY,
   DEFAULT_HYBRID_THRESHOLD,
@@ -42,21 +42,30 @@ import { DEFAULT_LOCALE, isLocale } from "./live/dashboard/i18n.js";
 import { loadModelRegistry } from "./providers/registry.js";
 import { loadPricingSnapshot } from "./providers/pricing.js";
 import { ACTION_SCHEMA_VERSION, PROMPT_VERSION, USAGE_MAPPING_VERSION } from "./providers/prompt.js";
-import type { DecisionRecord } from "./types.js";
 import { RunStore } from "./server/run-store.js";
 import { RunManager } from "./server/run-manager.js";
 import { createWebServer } from "./server/server.js";
 
 interface Flags { [key: string]: string; }
 
-function parseFlags(argv: string[]): Flags {
+function parseFlags(argv: string[], booleanFlags: ReadonlySet<string> = new Set()): Flags {
   const flags: Flags = {};
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (!flag?.startsWith("--")) throw new Error(`Unexpected argument: ${flag ?? ""}`);
+    const name = flag.slice(2);
     const value = argv[index + 1];
+    if (booleanFlags.has(name)) {
+      if (value === undefined || value.startsWith("--")) {
+        flags[name] = "true";
+        continue;
+      }
+      flags[name] = value;
+      index += 1;
+      continue;
+    }
     if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${flag}`);
-    flags[flag.slice(2)] = value;
+    flags[name] = value;
     index += 1;
   }
   return flags;
@@ -75,15 +84,28 @@ function required(flags: Flags, name: string): string {
 }
 
 async function runBench(argv: string[]): Promise<void> {
-  const flags = parseFlags(argv);
+  const flags = parseFlags(argv, new Set(["resume"]));
   const agentsArg = flags.agents ?? "random";
   const agentNames = agentsArg.split(",").map((value) => value.trim()).filter(Boolean);
   if (!agentNames.length) throw new Error("At least one agent is required");
   const concurrency = integer(flags, "concurrency", 1);
   if (concurrency < 1) throw new Error("--concurrency must be a positive integer");
   const seed = integer(flags, "seed", 42);
+  const resume = booleanFlag(flags, "resume", false);
+  const maxCostUsd = flags["max-cost-usd"] === undefined
+    ? undefined
+    : validateMaxCostUsd(Number(flags["max-cost-usd"]!.trim()), "--max-cost-usd");
+  if (maxCostUsd !== undefined && !flags.pricing) {
+    throw new Error("--max-cost-usd requires --pricing <path> so decision costs can be calculated");
+  }
+  const rpm = flags.rpm === undefined
+    ? undefined
+    : validateRpm(Number(flags.rpm.trim()), "--rpm");
+  const agentRpm = flags["agent-rpm"] === undefined
+    ? undefined
+    : parseAgentRpm(flags["agent-rpm"]!);
   const datasetPath = resolve(flags.dataset ?? "datasets/sample.jsonl");
-  const samples = await loadDataset(datasetPath);
+  const [samples, datasetBytes] = await Promise.all([loadDataset(datasetPath), readFile(datasetPath)]);
   const modelRegistry = await loadModelRegistry(flags.models ? resolve(flags.models) : undefined);
   const pricing = flags.pricing ? await loadPricingSnapshot(resolve(flags.pricing)) : undefined;
   const mortalConfig = flags["mortal-config"] ? await loadMortalConfig(resolve(flags["mortal-config"]!)) : undefined;
@@ -114,56 +136,56 @@ async function runBench(argv: string[]): Promise<void> {
     modelRegistry,
     ...(mortalConfig ? { mortalConfig } : {}),
   });
-  const records: DecisionRecord[] = [];
-  const summaries = [];
+  const out = resolve(flags.out ?? "results/latest");
   try {
-    for (const agent of agents) {
-      console.log(`Running ${agent.id} on ${samples.length} states (concurrency=${effectiveConcurrency})...`);
-      const rows = await runAgent(agent, samples, effectiveConcurrency);
-      records.push(...rows);
-      summaries.push(summarize(agent.id, rows, pricing));
-    }
-    const refs = samples.filter((sample) => sample.referenceAction !== undefined);
-    const mortalOnly = refs.length > 0 && refs.every((sample) => sample.referenceMetadata?.name.toLowerCase().startsWith("mortal"));
-    const referenceLabel = mortalOnly ? "Mortal agreement" : "Reference agreement";
-    const policyCounts = new Map<string, number>();
-    for (const sample of refs) {
-      const policy = sample.referenceMetadata?.name ?? "unknown";
-      policyCounts.set(policy, (policyCounts.get(policy) ?? 0) + 1);
-    }
-    const referencePolicies: ReferencePolicyCount[] = [...policyCounts.entries()]
-      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-      .map(([policy, sampleCount]) => ({ policy, samples: sampleCount }));
-    const out = resolve(flags.out ?? "results/latest");
-    await writeReport(out, summaries, records, {
-      dataset: flags.dataset ?? "datasets/sample.jsonl",
-      sampleCount: samples.length,
+    const result = await runBenchmark({
+      agents,
+      requestedAgentNames: agentNames,
+      samples,
       concurrency: effectiveConcurrency,
-      requestedConcurrency: concurrency,
-      seed,
-      requestedAgents: agentNames,
-      referenceLabel,
-      referencePolicies,
-      openaiModel: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
-      openaiReasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
-      modelsFile: flags.models ?? null,
-      registryHash: modelRegistry.hash,
-      promptVersion: PROMPT_VERSION,
-      actionSchemaVersion: ACTION_SCHEMA_VERSION,
-      usageMappingVersion: USAGE_MAPPING_VERSION,
-      registryModels: modelRegistry.definitionsFor([...agentNames, hybridFallbackModel]),
-      hybridPrimary,
-      hybridFallbackModel,
-      ...(agentNames.includes("gemini-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision")
-        ? { geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL }
-        : {}),
-      ...(agentNames.includes("openai-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision")
-        ? { openaiDecisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL }
-        : {}),
-      ...(pricing ? { pricingSnapshot: pricing } : {}),
-    }, referenceLabel, referencePolicies);
-    console.log(`Wrote ${out}/report.json and report.md`);
-    for (const summary of summaries) {
+      outDir: out,
+      resume,
+      ...(pricing ? { pricing } : {}),
+      ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+      ...(rpm !== undefined ? { rpm } : {}),
+      ...(agentRpm ? { agentRpm } : {}),
+      datasetPath: flags.dataset ?? "datasets/sample.jsonl",
+      datasetBytes,
+      metadata: {
+        dataset: flags.dataset ?? "datasets/sample.jsonl",
+        sampleCount: samples.length,
+        concurrency: effectiveConcurrency,
+        requestedConcurrency: concurrency,
+        seed,
+        requestedAgents: agentNames,
+        openaiModel: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
+        openaiReasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
+        modelsFile: flags.models ?? null,
+        registryHash: modelRegistry.hash,
+        promptVersion: PROMPT_VERSION,
+        actionSchemaVersion: ACTION_SCHEMA_VERSION,
+        usageMappingVersion: USAGE_MAPPING_VERSION,
+        registryModels: modelRegistry.definitionsFor([...agentNames, hybridFallbackModel]),
+        hybridPrimary,
+        hybridFallbackModel,
+        ...(agentNames.includes("gemini-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision")
+          ? { geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL }
+          : {}),
+        ...(agentNames.includes("openai-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision")
+          ? { openaiDecisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL }
+          : {}),
+        ...(pricing ? { pricingSnapshot: pricing } : {}),
+      },
+      onProgress: (message) => console.log(message),
+    });
+    if (result.stoppedEarly) {
+      const budgetNote = result.budgetUsd !== undefined && result.spentUsd !== undefined
+        ? ` (spent $${result.spentUsd.toFixed(6)} / budget $${result.budgetUsd.toFixed(6)} USD)`
+        : "";
+      console.log(`Stopped early (${result.stopReason ?? "unknown"})${budgetNote}. Re-run with --resume to continue.`);
+    }
+    console.log(`Wrote ${out}/report.json, report.md, and records.jsonl`);
+    for (const summary of result.summaries) {
       const match = summary.exactMatchRate === undefined ? "n/a" : `${(summary.exactMatchRate * 100).toFixed(1)}%`;
       console.log(`${summary.agentId}: match=${match}, p50=${summary.p50LatencyMs.toFixed(1)}ms, p95=${summary.p95LatencyMs.toFixed(1)}ms`);
     }

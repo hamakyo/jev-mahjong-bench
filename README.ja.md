@@ -126,6 +126,39 @@ pnpm bench -- \
   --out results/decisions-3way
 ```
 
+### 逐次保存・途中再開・予算上限・RPM制御
+
+判断ベンチマークは1問完了するごとに結果を `<out>/records.jsonl` へ逐次追記し、データセット整合性メタデータを `<out>/checkpoint.meta.json` に保存します。
+
+- `--resume`: 既存の `<out>/records.jsonl` を読み込み、成功済みの `(agentId, sampleId)` をスキップして未処理分と失敗行だけを再実行し、元のデータセット順で `report.json` / `report.md` を出力します。末尾の壊れたJSON行は安全に無視し、データセットの不一致は実行前に検出して停止します。
+- `--max-cost-usd <n>`（`--pricing <path>` 必須）: 1問ごとに推定コストを加算し、上限到達時点で未開始リクエストの起動を安全に停止します。完了済みレコードと途中停止メタデータ（`stoppedEarly`・`stopReason: "budget_exceeded"`・`budgetUsd`・`spentUsd`）を `report.json` / `report.md` に書き出すため、上限を引き上げて `--resume` でそのまま継続できます。
+- `--rpm <n>` / `--agent-rpm <agentId=n,...>`: `--concurrency > 1` の並列実行時でもエージェントごとの毎分リクエスト上限を超えないペースで送信します。
+
+```bash
+# 予算上限・エージェント別RPM付きで実行
+pnpm bench -- \
+  --agents jev,gemini-decision,openai-decision \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --pricing pricing.example.yaml \
+  --concurrency 4 \
+  --max-cost-usd 1.00 \
+  --rpm 120 \
+  --agent-rpm gemini-decision=1200,openai-decision=500,jev=60 \
+  --out results/decisions-3way
+
+# 中断や予算到達後に上限を上げて途中から再開
+pnpm bench -- \
+  --agents jev,gemini-decision,openai-decision \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --pricing pricing.example.yaml \
+  --concurrency 4 \
+  --max-cost-usd 2.50 \
+  --rpm 120 \
+  --agent-rpm gemini-decision=1200,openai-decision=500,jev=60 \
+  --resume \
+  --out results/decisions-3way
+```
+
 計測する主な指標は、成功率、合法手率、参照方策との一致率、平均・p50・p95
 レイテンシ、確信度、ECE、Brier score、入力／出力token数です。
 

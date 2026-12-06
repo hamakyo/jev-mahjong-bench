@@ -12,6 +12,7 @@ const SECRET_VALUE = /(?:\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{10,}|\bAIza[0-9A-Za-z
 const SAFE_CONFIG_KEYS = [
   "agents", "seats", "games", "pairedRuns", "mode", "rule", "seed", "seatPolicy", "timeoutMs",
   "dataset", "concurrency", "thresholds", "hybridThreshold", "hybridPrimary", "hybridFallback", "models", "pricing", "mortalConfig",
+  "resume", "maxCostUsd", "rpm", "agentRpm",
 ] as const;
 
 export interface PublishedDataset {

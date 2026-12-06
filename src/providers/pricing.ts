@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { canonicalJson } from "../mjai/tiles.js";
-import type { ProviderCallRecord } from "./types.js";
+import type { DecisionRecord } from "../types.js";
+import type { NormalizedUsage, ProviderCallRecord } from "./types.js";
 
 export interface ModelPricing {
   inputPer1kTokens?: number;
@@ -109,13 +110,15 @@ function per1k(price: ModelPricing, field: "input" | "output" | "cacheRead" | "c
   return million === undefined ? undefined : million / 1_000;
 }
 
-function priceForCall(call: ProviderCallRecord, price: ModelPricing): number | undefined {
-  const usage = call.usage;
-  if (!usage) return undefined;
+function priceForUsage(
+  usage: NormalizedUsage,
+  price: ModelPricing,
+  providerId?: string,
+): number | undefined {
   const inputPrice = per1k(price, "input");
   const outputPrice = per1k(price, "output");
   const uncachedInputTokens = usage.uncachedInputTokens
-    ?? ((call.providerId === "openai" || call.providerId === "openai-compatible") && usage.inputTokens !== undefined
+    ?? ((providerId === "openai" || providerId === "openai-compatible") && usage.inputTokens !== undefined
       ? Math.max(0, usage.inputTokens - (usage.cachedInputTokens ?? 0) - (usage.cacheCreationInputTokens ?? 0))
       : usage.inputTokens);
   if (uncachedInputTokens !== undefined && inputPrice === undefined) return undefined;
@@ -133,6 +136,56 @@ function priceForCall(call: ProviderCallRecord, price: ModelPricing): number | u
   return inputCost + cacheReadCost + cacheCreationCost + outputCost;
 }
 
+function priceForCall(call: ProviderCallRecord, price: ModelPricing): number | undefined {
+  if (!call.usage) return undefined;
+  return priceForUsage(call.usage, price, call.providerId);
+}
+
+export function findModelPricing(
+  call: Pick<ProviderCallRecord, "modelId" | "providerId" | "model">,
+  snapshot: PricingSnapshot,
+): ModelPricing | undefined {
+  return snapshot.models[call.modelId]
+    ?? snapshot.models[`${call.providerId}:${call.model}`]
+    ?? snapshot.models[call.model];
+}
+
+export function providerCallCostUsd(
+  call: ProviderCallRecord,
+  snapshot: PricingSnapshot,
+): number | undefined {
+  const price = findModelPricing(call, snapshot);
+  if (!price) return undefined;
+  return priceForCall(call, price);
+}
+
+export function decisionRecordCostUsd(
+  record: Pick<DecisionRecord, "agentId" | "providerCalls" | "normalizedUsage" | "inputTokens" | "outputTokens">,
+  snapshot: PricingSnapshot,
+): number | undefined {
+  if (record.providerCalls?.length) {
+    let total = 0;
+    for (const call of record.providerCalls) {
+      if (!call.usage) continue;
+      const cost = providerCallCostUsd(call, snapshot);
+      if (cost === undefined) return undefined;
+      total += cost;
+    }
+    return total;
+  }
+  const hasUsage = record.normalizedUsage !== undefined
+    || record.inputTokens !== undefined
+    || record.outputTokens !== undefined;
+  if (!hasUsage) return 0;
+  const price = snapshot.models[record.agentId];
+  if (!price) return undefined;
+  const usage: NormalizedUsage = record.normalizedUsage ?? {
+    ...(typeof record.inputTokens === "number" ? { inputTokens: record.inputTokens } : {}),
+    ...(typeof record.outputTokens === "number" ? { outputTokens: record.outputTokens } : {}),
+  };
+  return priceForUsage(usage, price);
+}
+
 export function costPerDecisionUsd(
   calls: readonly ProviderCallRecord[],
   snapshot: PricingSnapshot,
@@ -141,9 +194,7 @@ export function costPerDecisionUsd(
   if (!calls.length || !Number.isInteger(decisionCount) || decisionCount < 1) return undefined;
   let total = 0;
   for (const call of calls) {
-    const price = snapshot.models[call.modelId] ?? snapshot.models[`${call.providerId}:${call.model}`] ?? snapshot.models[call.model];
-    if (!price) return undefined;
-    const cost = priceForCall(call, price);
+    const cost = providerCallCostUsd(call, snapshot);
     if (cost === undefined) return undefined;
     total += cost;
   }
