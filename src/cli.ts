@@ -4,6 +4,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgents } from "./agents/registry.js";
+import { DEFAULT_GEMINI_DECISION_MODEL, GeminiDecisionAgent } from "./agents/gemini-decision.js";
 import { GptAgent } from "./agents/gpt.js";
 import { JevAgent } from "./agents/jev.js";
 import { loadMortalConfig } from "./agents/mortal.js";
@@ -20,7 +21,13 @@ import { addMortalReferences } from "./benchmark/reference-mortal.js";
 import { summarize } from "./benchmark/metrics.js";
 import { writeReport, type ReferencePolicyCount } from "./benchmark/report.js";
 import { runAgent } from "./benchmark/run.js";
-import { DEFAULT_HYBRID_THRESHOLD } from "./agents/hybrid.js";
+import {
+  DEFAULT_HYBRID_PRIMARY,
+  DEFAULT_HYBRID_THRESHOLD,
+  isHybridAgentSpec,
+  parseHybridAgentSpec,
+  validateHybridPrimary,
+} from "./agents/hybrid.js";
 import { runTournament, type TournamentOptions } from "./tournament/run.js";
 import { LiveEventHub } from "./live/hub.js";
 import { SnapshotStore } from "./live/snapshot.js";
@@ -86,13 +93,21 @@ async function runBench(argv: string[]): Promise<void> {
   if (!Number.isFinite(hybridThreshold) || hybridThreshold < 0 || hybridThreshold > 1) {
     throw new Error("--hybrid-threshold must be a finite number between 0 and 1");
   }
+  const hybridPrimary = flags["hybrid-primary"] === undefined
+    ? DEFAULT_HYBRID_PRIMARY
+    : validateHybridPrimary(flags["hybrid-primary"]!);
   const hybridFallbackModel = flags["hybrid-fallback"] ?? "gpt";
+  const parsedHybrids = agentNames
+    .map((agent) => parseHybridAgentSpec(agent))
+    .filter((spec): spec is NonNullable<typeof spec> => spec !== undefined);
   modelRegistry.validateSelected([
     ...agentNames,
-    ...(agentNames.some((agent) => agent === "hybrid" || agent.startsWith("hybrid@")) ? [hybridFallbackModel] : []),
+    ...(parsedHybrids.length ? [hybridFallbackModel] : []),
+    ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision") ? ["gemini-decision"] : []),
   ]);
   const agents = createAgents(agentNames, seed, {
     hybridThreshold,
+    hybridPrimary,
     hybridFallbackModel,
     modelRegistry,
     ...(mortalConfig ? { mortalConfig } : {}),
@@ -135,7 +150,11 @@ async function runBench(argv: string[]): Promise<void> {
       actionSchemaVersion: ACTION_SCHEMA_VERSION,
       usageMappingVersion: USAGE_MAPPING_VERSION,
       registryModels: modelRegistry.definitionsFor([...agentNames, hybridFallbackModel]),
+      hybridPrimary,
       hybridFallbackModel,
+      ...(agentNames.includes("gemini-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision")
+        ? { geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL }
+        : {}),
       ...(pricing ? { pricingSnapshot: pricing } : {}),
     }, referenceLabel, referencePolicies);
     console.log(`Wrote ${out}/report.json and report.md`);
@@ -248,11 +267,19 @@ async function runHybridSweep(argv: string[]): Promise<void> {
     throw new Error("--thresholds must be comma-separated finite numbers between 0 and 1");
   }
   const datasetSha256 = createHash("sha256").update(await readFile(datasetPath)).digest("hex");
+  const hybridPrimary = flags["hybrid-primary"] === undefined
+    ? DEFAULT_HYBRID_PRIMARY
+    : validateHybridPrimary(flags["hybrid-primary"]!);
   const models = {
-    jev: {
-      model: process.env.TYPESAFE_MODEL ?? "system-one",
-      reasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
-    },
+    jev: hybridPrimary === "gemini-decision"
+      ? {
+        model: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
+        reasoningEffort: "default",
+      }
+      : {
+        model: process.env.TYPESAFE_MODEL ?? "system-one",
+        reasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
+      },
     gpt: {
       model: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
       reasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
@@ -277,7 +304,7 @@ async function runHybridSweep(argv: string[]): Promise<void> {
       ...(cost ? { cost } : {}),
     });
   } else {
-    const jev = new JevAgent();
+    const jev = hybridPrimary === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent();
     const gpt = new GptAgent();
     cache = await collectHybridCalls(samples, { jev, gpt }, { datasetSha256, models });
     result = evaluateHybridThresholds(samples, cache, thresholds, {
@@ -304,11 +331,14 @@ async function tournamentOptionsFromFlags(flags: Flags): Promise<TournamentOptio
   const hasPairedRuns = flags["paired-runs"] !== undefined;
   if (hasGames && hasPairedRuns) throw new Error("--games and --paired-runs are mutually exclusive");
   const hybridThreshold = flags["hybrid-threshold"] === undefined
-    ? (seats.some((seat) => seat === "hybrid" || seat.startsWith("hybrid@")) ? DEFAULT_HYBRID_THRESHOLD : undefined)
+    ? (seats.some((seat) => isHybridAgentSpec(seat)) ? DEFAULT_HYBRID_THRESHOLD : undefined)
     : Number.parseFloat(flags["hybrid-threshold"]!);
   if (hybridThreshold !== undefined && (!Number.isFinite(hybridThreshold) || hybridThreshold < 0 || hybridThreshold > 1)) {
     throw new Error("--hybrid-threshold must be a finite number between 0 and 1");
   }
+  const hybridPrimary = flags["hybrid-primary"] === undefined
+    ? undefined
+    : validateHybridPrimary(flags["hybrid-primary"]!);
   const options: TournamentOptions = {
     seats,
     ...(hasPairedRuns ? { pairedRuns: integer(flags, "paired-runs", 0) } : { games: integer(flags, "games", 1) }),
@@ -320,6 +350,7 @@ async function tournamentOptionsFromFlags(flags: Flags): Promise<TournamentOptio
     timeoutMs: integer(flags, "timeout-ms", 60_000),
     modelRegistry,
     ...(pricing ? { pricing } : {}),
+    ...(hybridPrimary ? { hybridPrimary } : {}),
     ...(flags["hybrid-fallback"] ? { hybridFallbackModel: flags["hybrid-fallback"] } : {}),
     ...(hybridThreshold !== undefined ? { hybridThreshold } : {}),
     ...(mortalConfig ? { mortalConfig } : {}),

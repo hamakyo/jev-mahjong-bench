@@ -4,6 +4,7 @@ import { access } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { RunStore, type RunRecord, type RunType } from "./run-store.js";
+import { validateHybridPrimary } from "../agents/hybrid.js";
 import { DEFAULT_HYBRID_THRESHOLDS } from "../benchmark/hybrid-sweep.js";
 
 export interface CreateRunInput {
@@ -64,6 +65,8 @@ function normalizeTournament(input: Record<string, unknown>): Record<string, unk
     delete config.games;
   }
   if (input.hybridThreshold !== undefined) config.hybridThreshold = numberValue(input.hybridThreshold, "hybridThreshold", 0.3, 0, 1);
+  const hybridPrimary = optionalPath(input.hybridPrimary, "hybridPrimary");
+  if (hybridPrimary) config.hybridPrimary = validateHybridPrimary(hybridPrimary);
   for (const name of ["models", "pricing", "mortalConfig", "hybridFallback"] as const) {
     const value = optionalPath(input[name], name);
     if (value) config[name] = value;
@@ -83,6 +86,8 @@ function normalizeBenchmark(input: Record<string, unknown>): Record<string, unkn
     seed: integerValue(input.seed, "seed", 42, 0),
   };
   if (input.hybridThreshold !== undefined) config.hybridThreshold = numberValue(input.hybridThreshold, "hybridThreshold", 0.3, 0, 1);
+  const hybridPrimary = optionalPath(input.hybridPrimary, "hybridPrimary");
+  if (hybridPrimary) config.hybridPrimary = validateHybridPrimary(hybridPrimary);
   for (const name of ["models", "pricing", "mortalConfig", "hybridFallback"] as const) {
     const value = optionalPath(input[name], name);
     if (value) config[name] = value;
@@ -102,6 +107,8 @@ function normalizeSweep(input: Record<string, unknown>): Record<string, unknown>
   };
   const cacheIn = optionalPath(input.cacheIn, "cacheIn");
   if (cacheIn) config.cacheIn = cacheIn;
+  const hybridPrimary = optionalPath(input.hybridPrimary, "hybridPrimary");
+  if (hybridPrimary) config.hybridPrimary = validateHybridPrimary(hybridPrimary);
   return config;
 }
 
@@ -293,7 +300,7 @@ export class RunManager {
           ...flags(run.config, {
             seats: "seats", games: "games", pairedRuns: "paired-runs", mode: "mode", rule: "rule", seed: "seed",
             seatPolicy: "seat-policy", timeoutMs: "timeout-ms", hybridThreshold: "hybrid-threshold",
-            hybridFallback: "hybrid-fallback", models: "models", pricing: "pricing", mortalConfig: "mortal-config",
+            hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models", pricing: "pricing", mortalConfig: "mortal-config",
           }),
           "--out", out, "--host", "127.0.0.1", "--port", String(port), "--exit-on-complete", "true",
         ],
@@ -305,7 +312,7 @@ export class RunManager {
         args: [
           ...flags(run.config, {
             agents: "agents", dataset: "dataset", concurrency: "concurrency", seed: "seed",
-            hybridThreshold: "hybrid-threshold", hybridFallback: "hybrid-fallback", models: "models",
+            hybridThreshold: "hybrid-threshold", hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models",
             pricing: "pricing", mortalConfig: "mortal-config",
           }),
           "--out", out,
@@ -315,7 +322,7 @@ export class RunManager {
     return {
       script: "hybrid:sweep",
       args: [
-        ...flags(run.config, { dataset: "dataset", thresholds: "thresholds", cacheIn: "cache-in" }),
+        ...flags(run.config, { dataset: "dataset", thresholds: "thresholds", cacheIn: "cache-in", hybridPrimary: "hybrid-primary" }),
         "--out", out,
       ],
     };

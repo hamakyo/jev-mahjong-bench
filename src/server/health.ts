@@ -73,7 +73,8 @@ export function redactLog(text: string): string {
   return text
     .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
     .replace(/\bsk-[A-Za-z0-9_-]{10,}/g, "[REDACTED]")
-    .replace(/((?:Authorization|X-Api-Key)\s*:\s*)(?!Bearer\s+\[REDACTED\]|\[REDACTED\])\S+/gi, "$1[REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, "[REDACTED]")
+    .replace(/((?:Authorization|X-Api-Key|X-Goog-Api-Key)\s*:\s*)(?!Bearer\s+\[REDACTED\]|\[REDACTED\])\S+/gi, "$1[REDACTED]")
     .replace(/(["']?(?:api[_-]?key|token|secret|password)["']?\s*:\s*["']?)([^"',\s}]+)/gi, "$1[REDACTED]")
     .replace(/((?:API[_-]?KEY|TOKEN|SECRET|PASSWORD)\s*[=:]\s*)\S+/gi, "$1[REDACTED]");
 }

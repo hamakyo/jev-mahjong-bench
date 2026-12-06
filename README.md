@@ -105,15 +105,15 @@ pnpm benchmark:publish -- --run-id <run-id> --category providers --slug jev-vs-g
 See [`benchmarks/README.md`](benchmarks/README.md) for the retention, naming,
 secret-safety, and external raw-artifact policy.
 
-### Run Jev and GPT
+### Run Jev, Gemini Decisions, and GPT
 
 ```bash
 cp .env.example .env
-# fill TYPESAFE_API_KEY and OPENAI_API_KEY
+# fill TYPESAFE_API_KEY, GEMINI_API_KEY, and/or OPENAI_API_KEY
 set -a && source .env && set +a
 
 pnpm bench -- \
-  --agents jev,gpt,hybrid,random \
+  --agents jev,gemini-decision,gpt,hybrid,random \
   --dataset datasets/sample.jsonl \
   --hybrid-threshold 0.75 \
   --out results/live
@@ -124,7 +124,11 @@ Optional:
 ```bash
 OPENAI_MODEL=gpt-5.6-luna
 OPENAI_REASONING_EFFORT=none
+GEMINI_DECISION_MODEL=gemini-decision-1
+# GEMINI_DECISIONS_BASE_URL=https://generativelanguage.googleapis.com
 ```
+
+`gemini-decision` calls the Gemini Decisions REST API (`POST /v1beta/decisions`) with `type: "choice"` and returns `action`, per-option `probabilities`, calibrated `confidence`, and `outputTokens: 0`. When only one legal action exists, it short-circuits without calling the API. Pricing for `gemini-decision-1` ($0.10 / 1M input tokens, $0 output) is included in `pricing.example.yaml`.
 
 ## Dataset format
 
@@ -193,12 +197,13 @@ should not be redistributed without checking those terms.
 Key options (availability depends on the selected command):
 
 ```text
---agents <list>       jev,gpt,hybrid,hybrid@0.30,mortal,random
+--agents <list>       jev,gemini-decision,gpt,hybrid,hybrid@0.30,hybrid:gemini-decision@0.30,mortal,random
 --dataset <path>      JSONL dataset
 --out <dir>           report directory
 --concurrency <n>     concurrent decisions per agent (default: 1)
 --seed <n>            deterministic random seed (default: 42)
---hybrid-threshold <n> Jev confidence threshold for hybrid (default: 0.75)
+--hybrid-threshold <n> primary confidence threshold for hybrid (default: 0.75)
+--hybrid-primary <id> primary decision agent for hybrid: jev or gemini-decision (default: jev)
 --hybrid-fallback <id> registered model used by hybrid escalation (default: gpt)
 --models <path>       YAML model registry for pluggable providers
 --pricing <path>      pinned YAML pricing snapshot
@@ -429,12 +434,19 @@ pnpm tournament -- \
 `hybrid@<threshold>` is included in the agent ID and tournament configuration
 hash. The legacy `hybrid` seat still uses `--hybrid-threshold` (default `0.75`).
 
-### Jev confidence Hybrid
+### Confidence-gated Hybrid (`jev` or `gemini-decision`)
 
-Hybrid calls Jev first. A legal Jev action with confidence at or above the
-threshold is kept; missing, invalid, low-confidence, or illegal Jev output is
-escalated once to GPT. GPT is checked against the same closed legal-action set,
-and a legal Jev action is recorded as an explicit fallback if GPT fails.
+Hybrid calls its primary decision agent first (`jev` by default, or `gemini-decision` with `--hybrid-primary gemini-decision` or `hybrid:gemini-decision@<threshold>`). A legal primary action with confidence at or above the threshold is kept; missing, invalid, low-confidence, or illegal output is escalated once to the fallback model (`gpt` by default). The fallback is checked against the same closed legal-action set, and a legal primary action is recorded as an explicit fallback if escalation fails.
+
+```bash
+pnpm bench -- \
+  --agents jev,gemini-decision,gpt,hybrid \
+  --hybrid-primary gemini-decision \
+  --hybrid-threshold 0.75 \
+  --pricing pricing.example.yaml \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --out results/hybrid-gemini
+```
 
 ```bash
 pnpm bench -- \
