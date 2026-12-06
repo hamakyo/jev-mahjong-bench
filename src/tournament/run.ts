@@ -12,7 +12,16 @@ import type {
 import type { ProviderCallRecord } from "../providers/types.js";
 import { canonicalJson } from "../mjai/tiles.js";
 import { createGameAgent, type GameAgentWithMetadata } from "../agents/game.js";
-import { DEFAULT_HYBRID_THRESHOLD, parseHybridAgentSpec } from "../agents/hybrid.js";
+import { DEFAULT_GEMINI_DECISION_MODEL } from "../agents/gemini-decision.js";
+import {
+  DEFAULT_HYBRID_PRIMARY,
+  DEFAULT_HYBRID_THRESHOLD,
+  hybridAgentId,
+  isHybridAgentSpec,
+  parseHybridAgentSpec,
+  validateHybridPrimary,
+  type HybridPrimaryAgentId,
+} from "../agents/hybrid.js";
 import { mortalReferencePolicy, type MortalConfig } from "../agents/mortal.js";
 import { aggregateTournament, renderTournamentMarkdown, type TournamentMetrics } from "./metrics.js";
 import { extractGameOutcomes } from "./outcomes.js";
@@ -36,6 +45,7 @@ export interface TournamentOptions {
   out: string;
   timeoutMs: number;
   hybridThreshold?: number;
+  hybridPrimary?: HybridPrimaryAgentId;
   hybridFallbackModel?: string;
   modelRegistry?: ModelRegistry;
   pricing?: PricingSnapshot;
@@ -70,39 +80,53 @@ function fileToken(value: string): string {
 }
 
 function effectiveHybridThreshold(options: TournamentOptions): number | undefined {
-  return options.hybridThreshold ?? (options.seats.some((seat) => seat.trim() === "hybrid" || seat.trim().startsWith("hybrid@")) ? DEFAULT_HYBRID_THRESHOLD : undefined);
+  return options.hybridThreshold ?? (options.seats.some((seat) => isHybridAgentSpec(seat)) ? DEFAULT_HYBRID_THRESHOLD : undefined);
+}
+
+function effectiveHybridPrimary(options: TournamentOptions): HybridPrimaryAgentId {
+  return options.hybridPrimary ? validateHybridPrimary(options.hybridPrimary) : DEFAULT_HYBRID_PRIMARY;
 }
 
 interface HybridTournamentAgentMetadata {
   seat: number;
   requestedAgent: string;
   agentId: string;
+  primaryId: HybridPrimaryAgentId;
   threshold: number;
   settingsSha256: string;
 }
 
 function hybridTournamentAgents(options: TournamentOptions): HybridTournamentAgentMetadata[] {
   const fallback = effectiveHybridThreshold(options) ?? DEFAULT_HYBRID_THRESHOLD;
+  const defaultPrimary = effectiveHybridPrimary(options);
   const registry = options.modelRegistry ?? createModelRegistry();
   const fallbackModelId = options.hybridFallbackModel ?? "gpt";
   const fallbackModel = registry.resolve(fallbackModelId);
   return options.seats.flatMap((requestedAgent, seat) => {
     const spec = parseHybridAgentSpec(requestedAgent.trim());
     if (!spec) return [];
+    const primaryId = spec.primary ?? defaultPrimary;
     const threshold = spec.threshold ?? fallback;
-    const agentId = `hybrid@${threshold}`;
+    const agentId = hybridAgentId(threshold, primaryId);
     const settings = {
       requestedAgent,
       agentId,
+      primaryId,
       threshold,
-      jevModel: process.env.TYPESAFE_MODEL ?? "system-one",
-      jevReasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
+      ...(primaryId === "gemini-decision"
+        ? {
+          geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
+        }
+        : {
+          jevModel: process.env.TYPESAFE_MODEL ?? "system-one",
+          jevReasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
+        }),
       gptModel: fallbackModel.model,
       gptReasoningEffort: fallbackModel.reasoningEffort ?? "none",
       fallbackModelId,
       fallbackModelFingerprint: fallbackModel.fingerprint,
     };
-    return [{ seat, requestedAgent, agentId, threshold, settingsSha256: sha256(canonicalJson(settings)) }];
+    return [{ seat, requestedAgent, agentId, primaryId, threshold, settingsSha256: sha256(canonicalJson(settings)) }];
   });
 }
 
@@ -122,7 +146,9 @@ function gameId(
   rotationIndex: number,
 ): string {
   const registry = options.modelRegistry ?? createModelRegistry();
-  const hybridFallbackModel = seats.some((seat) => seat === "hybrid" || seat.startsWith("hybrid@"))
+  const hasHybrid = seats.some((seat) => isHybridAgentSpec(seat));
+  const hybridPrimary = hasHybrid ? effectiveHybridPrimary(options) : null;
+  const hybridFallbackModel = hasHybrid
     ? options.hybridFallbackModel ?? "gpt"
     : null;
   const registryModels = [...new Set([
@@ -142,6 +168,7 @@ function gameId(
     rotationIndex,
     seats,
     hybridThreshold: effectiveHybridThreshold(options) ?? null,
+    ...(hybridPrimary && hybridPrimary !== DEFAULT_HYBRID_PRIMARY ? { hybridPrimary } : {}),
     registryHash: registry.hash,
     registryModels,
     hybridFallbackModel,
@@ -321,14 +348,17 @@ function hybridMetadata(metadata: Record<string, unknown> | undefined): Record<s
 
 function hybridProviderMetadata(
   metadata: Record<string, unknown> | undefined,
-  provider: "jev" | "gpt",
+  provider: "primary" | "jev" | "gpt",
 ): Record<string, unknown> | undefined {
-  return objectValue(hybridMetadata(metadata)?.[provider]);
+  const hybrid = hybridMetadata(metadata);
+  if (!hybrid) return undefined;
+  if (provider === "primary") return objectValue(hybrid.primary) ?? objectValue(hybrid.jev);
+  return objectValue(hybrid[provider]);
 }
 
 function providerRetryCount(
   metadata: Record<string, unknown> | undefined,
-  provider: "jev" | "gpt",
+  provider: "primary" | "jev" | "gpt",
 ): number {
   return numberValue(objectValue(hybridProviderMetadata(metadata, provider)?.metadata)?.retryCount);
 }
@@ -336,7 +366,7 @@ function providerRetryCount(
 function retryCountFromMetadata(metadata: Record<string, unknown> | undefined): number {
   const hybrid = hybridMetadata(metadata);
   if (hybrid) {
-    return providerRetryCount(metadata, "jev") + providerRetryCount(metadata, "gpt");
+    return providerRetryCount(metadata, "primary") + providerRetryCount(metadata, "gpt");
   }
   return numberValue(metadata?.retryCount);
 }
@@ -359,7 +389,8 @@ function isHybridEscalated(metadata: Record<string, unknown> | undefined): boole
 }
 
 function isJevFallback(metadata: Record<string, unknown> | undefined): boolean {
-  return hybridMetadata(metadata)?.finalSource === "jev-fallback";
+  const source = hybridMetadata(metadata)?.finalSource;
+  return source === "jev-fallback" || source === "gemini-decision-fallback";
 }
 
 function emitLive(observer: TournamentObserver | undefined, event: TournamentEvent): void {
@@ -537,6 +568,7 @@ async function runGame(
       agents.push(createGameAgent(name, game.seed + seat, {
         ...(options.mortalConfig ? { mortalConfig: options.mortalConfig } : {}),
         ...(options.hybridThreshold !== undefined ? { hybridThreshold: options.hybridThreshold } : {}),
+        ...(options.hybridPrimary ? { hybridPrimary: options.hybridPrimary } : {}),
         ...(options.hybridFallbackModel ? { hybridFallbackModel: options.hybridFallbackModel } : {}),
         ...(options.modelRegistry ? { modelRegistry: options.modelRegistry } : {}),
       }));
@@ -713,16 +745,21 @@ function validateOptions(options: TournamentOptions): void {
   if (options.hybridThreshold !== undefined && (!Number.isFinite(options.hybridThreshold) || options.hybridThreshold < 0 || options.hybridThreshold > 1)) {
     throw new Error("--hybrid-threshold must be a finite number between 0 and 1");
   }
+  if (options.hybridPrimary !== undefined) validateHybridPrimary(options.hybridPrimary);
   for (const seat of options.seats) parseHybridAgentSpec(seat.trim());
 }
 
 function modelMetadata(options: TournamentOptions, mortalPolicy: Record<string, unknown> | undefined): Record<string, unknown> {
   const hybridThreshold = effectiveHybridThreshold(options);
+  const hybridPrimary = effectiveHybridPrimary(options);
   const hybridAgents = hybridTournamentAgents(options);
   const registry = options.modelRegistry ?? createModelRegistry();
+  const hasHybrid = options.seats.some((seat) => isHybridAgentSpec(seat));
+  const usesGeminiDecision = options.seats.some((seat) => seat.trim() === "gemini-decision")
+    || hybridAgents.some((agent) => agent.primaryId === "gemini-decision");
   const modelIds = [...new Set([
     ...options.seats.filter((seat) => registry.has(seat)),
-    ...(options.seats.some((seat) => seat === "hybrid" || seat.startsWith("hybrid@")) ? [options.hybridFallbackModel ?? "gpt"] : []),
+    ...(hasHybrid ? [options.hybridFallbackModel ?? "gpt"] : []),
   ])];
   return {
     registryHash: registry.hash,
@@ -730,6 +767,7 @@ function modelMetadata(options: TournamentOptions, mortalPolicy: Record<string, 
     actionSchemaVersion: ACTION_SCHEMA_VERSION,
     usageMappingVersion: USAGE_MAPPING_VERSION,
     registryModels: registry.definitionsFor(modelIds),
+    hybridPrimary,
     hybridFallbackModel: options.hybridFallbackModel ?? "gpt",
     providerIds: modelIds.map((id) => registry.resolve(id).provider),
     selectedModelIds: modelIds,
@@ -738,6 +776,12 @@ function modelMetadata(options: TournamentOptions, mortalPolicy: Record<string, 
       model: process.env.TYPESAFE_MODEL ?? "system-one",
       reasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
     },
+    ...(usesGeminiDecision ? {
+      geminiDecision: {
+        provider: "gemini",
+        model: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
+      },
+    } : {}),
     gpt: {
       model: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
       reasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
@@ -752,10 +796,14 @@ export async function runTournament(options: TournamentOptions, runtime: Tournam
   const modelRegistry = options.modelRegistry ?? createModelRegistry();
   const effectiveOptions: TournamentOptions = { ...options, modelRegistry };
   validateOptions(effectiveOptions);
+  const hybridPrimary = effectiveHybridPrimary(effectiveOptions);
+  const parsedHybrids = effectiveOptions.seats
+    .map((seat) => parseHybridAgentSpec(seat.trim()))
+    .filter((spec): spec is NonNullable<typeof spec> => spec !== undefined);
   const selectedIds = [
     ...effectiveOptions.seats,
-    ...(effectiveOptions.seats.some((seat) => seat === "hybrid" || seat.startsWith("hybrid@"))
-      ? [effectiveOptions.hybridFallbackModel ?? "gpt"] : []),
+    ...(parsedHybrids.length ? [effectiveOptions.hybridFallbackModel ?? "gpt"] : []),
+    ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision") ? ["gemini-decision"] : []),
   ];
   // Resolve IDs and credentials before constructing RiichiEnvBridge in runGame.
   modelRegistry.validateSelected(selectedIds);

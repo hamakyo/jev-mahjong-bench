@@ -5,11 +5,16 @@ import type { LiveDecisionDiagnostics } from "../live/events.js";
 import { canonicalJson, mjaiToMpsz } from "../mjai/tiles.js";
 import { inspectGameDecisionInput } from "../game/input.js";
 import { GptAgent, GptRequestError } from "./gpt.js";
+import { GeminiDecisionAgent } from "./gemini-decision.js";
 import {
+  DEFAULT_HYBRID_PRIMARY,
   DEFAULT_HYBRID_THRESHOLD,
+  hybridAgentId,
   hybridGameDecision,
   parseHybridAgentSpec,
+  validateHybridPrimary,
   validateHybridThreshold,
+  type HybridPrimaryAgentId,
   type HybridTrace,
 } from "./hybrid.js";
 import { JevAgent } from "./jev.js";
@@ -30,6 +35,7 @@ export interface GameAgentWithMetadata extends GameAgent {
 export interface GameAgentFactoryOptions {
   mortalConfig?: MortalConfig;
   hybridThreshold?: number;
+  hybridPrimary?: HybridPrimaryAgentId;
   hybridFallbackModel?: string;
   modelRegistry?: ModelRegistry;
 }
@@ -96,8 +102,8 @@ function providerCallsFromHybridMetadata(metadata: Record<string, unknown> | und
   const hybrid = objectValue(metadata?.hybrid);
   if (!hybrid) return undefined;
   const calls: ProviderCallRecord[] = [];
-  for (const provider of ["jev", "gpt"] as const) {
-    const record = objectValue(hybrid[provider]);
+  const primaryRecord = objectValue(hybrid.primary) ?? objectValue(hybrid.jev);
+  for (const record of [primaryRecord, objectValue(hybrid.gpt)]) {
     const providerCalls = record?.providerCalls;
     if (Array.isArray(providerCalls)) calls.push(...structuredClone(providerCalls) as ProviderCallRecord[]);
   }
@@ -105,12 +111,15 @@ function providerCallsFromHybridMetadata(metadata: Record<string, unknown> | und
 }
 
 function diagnosticsForHybridTrace(trace: HybridTrace): LiveDecisionDiagnostics {
-  const final = trace.finalSource === "gpt" ? trace.gpt : trace.jev;
+  const primaryTrace = trace.primary ?? trace.jev;
+  const final = trace.finalSource === "gpt" ? trace.gpt : primaryTrace;
   return {
     ...(final?.confidence !== null && final?.confidence !== undefined ? { confidence: final.confidence } : {}),
     ...(final?.probabilities ? { probabilities: { ...final.probabilities } } : {}),
     providerMetadata: {
-      jev: structuredClone(trace.jev),
+      ...(trace.primaryId ? { primaryId: trace.primaryId } : {}),
+      ...(trace.primary ? { primary: structuredClone(trace.primary) } : {}),
+      ...(trace.jev ? { jev: structuredClone(trace.jev) } : {}),
       ...(trace.gpt ? { gpt: structuredClone(trace.gpt) } : {}),
     },
     hybridTrace: {
@@ -188,6 +197,52 @@ export class JevGameAgent implements GameAgentWithMetadata {
   async close(): Promise<void> { this.cancel(); }
 }
 
+export class GeminiDecisionGameAgent implements GameAgentWithMetadata {
+  readonly id = "gemini-decision";
+  private readonly agent: GeminiDecisionAgent;
+  private readonly controllers = new Set<AbortController>();
+  lastMetadata: Record<string, unknown> | undefined;
+  lastUsage: { inputTokens?: number; outputTokens?: number } | undefined;
+  lastProviderCalls: ProviderCallRecord[] | undefined;
+  lastDiagnostics: LiveDecisionDiagnostics | undefined;
+
+  constructor(agent?: GeminiDecisionAgent) {
+    this.agent = agent ?? new GeminiDecisionAgent();
+  }
+
+  async act(observation: GameObservation, signal?: AbortSignal): Promise<string> {
+    throwIfAborted(signal);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    this.controllers.add(controller);
+    try {
+      const decision = await this.agent.decideGame(gameDecisionInput(observation), controller.signal);
+      throwIfAborted(signal);
+      throwIfAborted(controller.signal);
+      this.lastMetadata = decision.metadata;
+      this.lastUsage = decision.usage;
+      this.lastProviderCalls = decision.providerCalls?.map((call) => structuredClone(call));
+      this.lastDiagnostics = diagnosticsForDecision(decision);
+      return decision.action;
+    } catch (error) {
+      this.lastMetadata = metadataFromError(error);
+      this.lastProviderCalls = this.agent.lastProviderCalls?.map((call) => structuredClone(call));
+      if (this.lastMetadata) this.lastDiagnostics = { providerMetadata: structuredClone(this.lastMetadata) };
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      this.controllers.delete(controller);
+    }
+  }
+
+  cancel(): void {
+    for (const controller of this.controllers) controller.abort();
+  }
+
+  async close(): Promise<void> { this.cancel(); }
+}
+
 export class GptGameAgent implements GameAgentWithMetadata {
   readonly id: string;
   private readonly agent = new GptAgent();
@@ -230,11 +285,19 @@ export class GptGameAgent implements GameAgentWithMetadata {
   async close(): Promise<void> { this.cancel(); }
 }
 
+export interface HybridGameDecisionProvider {
+  decideGame(input: GameDecisionInput, signal?: AbortSignal): Promise<AgentDecision>;
+  cancel?(): void;
+  close?(): Promise<void>;
+  lastProviderCalls?: ProviderCallRecord[] | undefined;
+}
+
 export class HybridGameAgent implements GameAgentWithMetadata {
   readonly id: string;
+  readonly primaryId: HybridPrimaryAgentId;
   private readonly threshold: number;
-  private readonly jev = new JevAgent();
-  private readonly gpt: { decideGame(input: GameDecisionInput, signal?: AbortSignal): Promise<AgentDecision>; cancel?(): void; close?(): Promise<void>; lastProviderCalls?: ProviderCallRecord[] | undefined };
+  private readonly primary: HybridGameDecisionProvider;
+  private readonly gpt: HybridGameDecisionProvider;
   private readonly controllers = new Set<AbortController>();
   private generation = 0;
   lastMetadata: Record<string, unknown> | undefined;
@@ -242,10 +305,17 @@ export class HybridGameAgent implements GameAgentWithMetadata {
   lastProviderCalls: ProviderCallRecord[] | undefined;
   lastDiagnostics: LiveDecisionDiagnostics | undefined;
 
-  constructor(threshold = DEFAULT_HYBRID_THRESHOLD, fallback: { decideGame(input: GameDecisionInput, signal?: AbortSignal): Promise<AgentDecision>; cancel?(): void; close?(): Promise<void>; lastProviderCalls?: ProviderCallRecord[] | undefined } = new GptAgent()) {
+  constructor(
+    threshold = DEFAULT_HYBRID_THRESHOLD,
+    fallback: HybridGameDecisionProvider = new GptAgent(),
+    primary?: HybridGameDecisionProvider,
+    primaryId: HybridPrimaryAgentId = DEFAULT_HYBRID_PRIMARY,
+  ) {
     this.threshold = validateHybridThreshold(threshold);
+    this.primaryId = primaryId;
+    this.primary = primary ?? (primaryId === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent());
     this.gpt = fallback;
-    this.id = `hybrid@${this.threshold}`;
+    this.id = hybridAgentId(this.threshold, this.primaryId);
   }
 
   async act(observation: GameObservation, signal?: AbortSignal): Promise<string> {
@@ -259,7 +329,8 @@ export class HybridGameAgent implements GameAgentWithMetadata {
       const input = gameDecisionInput(observation);
       let traceDiagnostics: LiveDecisionDiagnostics | undefined;
       const decision = await hybridGameDecision(input, this.threshold, {
-        jev: { decide: (value, providerSignal) => this.jev.decideGame(value, providerSignal) },
+        primaryId: this.primaryId,
+        primary: { decide: (value, providerSignal) => this.primary.decideGame(value, providerSignal) },
         gpt: { decide: (value, providerSignal) => this.gpt.decideGame(value, providerSignal) },
       }, controller.signal, (trace) => {
         traceDiagnostics = diagnosticsForHybridTrace(trace);
@@ -287,7 +358,11 @@ export class HybridGameAgent implements GameAgentWithMetadata {
     } catch (error) {
       this.lastMetadata = metadataFromError(error);
       this.lastProviderCalls = providerCallsFromHybridMetadata(this.lastMetadata)
-        ?? this.gpt.lastProviderCalls?.map((call) => structuredClone(call));
+        ?? [
+          ...(this.primary.lastProviderCalls?.map((call) => structuredClone(call)) ?? []),
+          ...(this.gpt.lastProviderCalls?.map((call) => structuredClone(call)) ?? []),
+        ];
+      if (!this.lastProviderCalls.length) this.lastProviderCalls = undefined;
       const metadataDiagnostics = hybridDiagnostics(this.lastMetadata);
       if (metadataDiagnostics) {
         this.lastDiagnostics = this.lastDiagnostics
@@ -310,7 +385,7 @@ export class HybridGameAgent implements GameAgentWithMetadata {
     for (const controller of this.controllers) controller.abort();
   }
 
-  async close(): Promise<void> { this.cancel(); await this.gpt.close?.(); }
+  async close(): Promise<void> { this.cancel(); await this.primary.close?.(); await this.gpt.close?.(); }
 }
 
 interface MortalGameProcess {
@@ -558,12 +633,21 @@ export function createGameAgent(name: string, seed: number, options: GameAgentFa
   const hybrid = parseHybridAgentSpec(normalized);
   const registry = options.modelRegistry ?? createModelRegistry();
   if (hybrid) {
+    const primaryId = hybrid.primary
+      ?? (options.hybridPrimary ? validateHybridPrimary(options.hybridPrimary) : DEFAULT_HYBRID_PRIMARY);
     const fallbackModel = registry.resolve(options.hybridFallbackModel ?? "gpt");
     const fallback = new GenericLlmGameAgent(createProvider(fallbackModel), fallbackModel);
-    return new HybridGameAgent(hybrid.threshold ?? options.hybridThreshold ?? DEFAULT_HYBRID_THRESHOLD, fallback);
+    const primary = primaryId === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent();
+    return new HybridGameAgent(
+      hybrid.threshold ?? options.hybridThreshold ?? DEFAULT_HYBRID_THRESHOLD,
+      fallback,
+      primary,
+      primaryId,
+    );
   }
   if (normalized === "random") return new RandomGameAgent(seed);
   if (normalized === "jev") return new JevGameAgent();
+  if (normalized === "gemini-decision") return new GeminiDecisionGameAgent();
   if (normalized === "mortal") {
     if (!options.mortalConfig) throw new Error("Mortal game agent requires --mortal-config");
     return new MortalGameAgent(options.mortalConfig);
@@ -572,5 +656,5 @@ export function createGameAgent(name: string, seed: number, options: GameAgentFa
     const model = registry.resolve(normalized);
     return new GenericLlmGameAgent(createProvider(model), model, normalized === "gpt" ? `gpt:${model.model}` : undefined);
   }
-  throw new Error(`Unknown game agent "${name}". Expected: jev, gpt, hybrid, mortal, random, or a registered model ID`);
+  throw new Error(`Unknown game agent "${name}". Expected: jev, gemini-decision, gpt, hybrid, mortal, random, or a registered model ID`);
 }

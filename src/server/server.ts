@@ -2,7 +2,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createHash } from "node:crypto";
 import { access, readFile, readdir, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
+import { DEFAULT_GEMINI_DECISION_MODEL, GEMINI_DECISION_AGENT_ID } from "../agents/gemini-decision.js";
 import { datasetStats, validateDataset } from "../benchmark/dataset-tools.js";
+import { canonicalJson } from "../mjai/tiles.js";
 import { createModelRegistry, loadModelRegistry } from "../providers/registry.js";
 import { listPublishedBenchmarks, publishBenchmark } from "../publish/benchmark.js";
 import { webDashboardCss, webDashboardHtml, webDashboardJs } from "./dashboard.js";
@@ -91,25 +93,41 @@ async function models(projectRoot: string): Promise<Record<string, unknown>> {
   const source = (await Promise.all(candidates.map(async (name) => ({ name, found: await exists(join(projectRoot, name)) }))))
     .find(({ found }) => found)?.name;
   const registry = source ? await loadModelRegistry(join(projectRoot, source)) : createModelRegistry();
+  const geminiModel = process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL;
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const geminiEntry = {
+    id: GEMINI_DECISION_AGENT_ID,
+    provider: "gemini",
+    model: geminiModel,
+    configured: geminiConfigured,
+    availability: geminiConfigured ? "available" : "missing-credentials",
+    adapter: "decisions",
+    fingerprint: createHash("sha256")
+      .update(canonicalJson({ id: GEMINI_DECISION_AGENT_ID, provider: "gemini", model: geminiModel }), "utf8")
+      .digest("hex"),
+  };
   return {
     registryHash: registry.hash,
     source: source ?? "built-in",
-    models: [...registry.models.values()].map((model) => {
-      const configured = [model.apiKeyEnv, ...Object.values(model.headers ?? {}).map(({ env }) => env)]
-        .every((name) => Boolean(process.env[name]));
-      return {
-        id: model.id,
-        provider: model.provider,
-        model: model.model,
-        configured,
-        availability: configured ? "available" : "missing-credentials",
-        adapter: model.provider === "openai" ? "responses" : model.provider === "anthropic" ? "messages" : `chat-completions/${model.requestMode}`,
-        ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
-        ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
-        ...(model.requestMode ? { requestMode: model.requestMode } : {}),
-        fingerprint: model.fingerprint,
-      };
-    }),
+    models: [
+      ...[...registry.models.values()].map((model) => {
+        const configured = [model.apiKeyEnv, ...Object.values(model.headers ?? {}).map(({ env }) => env)]
+          .every((name) => Boolean(process.env[name]));
+        return {
+          id: model.id,
+          provider: model.provider,
+          model: model.model,
+          configured,
+          availability: configured ? "available" : "missing-credentials",
+          adapter: model.provider === "openai" ? "responses" : model.provider === "anthropic" ? "messages" : `chat-completions/${model.requestMode}`,
+          ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
+          ...(model.maxOutputTokens !== undefined ? { maxOutputTokens: model.maxOutputTokens } : {}),
+          ...(model.requestMode ? { requestMode: model.requestMode } : {}),
+          fingerprint: model.fingerprint,
+        };
+      }),
+      geminiEntry,
+    ],
   };
 }
 

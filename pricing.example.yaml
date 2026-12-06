@@ -13,3 +13,6 @@ models:
   deepseek:
     inputPer1kTokens: 0.00028
     outputPer1kTokens: 0.00042
+  gemini-decision-1:
+    inputPer1kTokens: 0.0001
+    outputPer1kTokens: 0

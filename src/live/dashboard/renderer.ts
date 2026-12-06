@@ -21,7 +21,13 @@ export const decisionTableRendererJs = String.raw`
       : seat && debug.providerMetadataBySeat?.[seat] && typeof debug.providerMetadataBySeat[seat] === "object" ? debug.providerMetadataBySeat[seat] : {};
     const diagnosticProviderMetadata = diagnostics.providerMetadata && typeof diagnostics.providerMetadata === "object" && !Array.isArray(diagnostics.providerMetadata) ? diagnostics.providerMetadata : {};
     const finalSource = typeof diagnostics.hybridTrace?.finalSource === "string" ? diagnostics.hybridTrace.finalSource : undefined;
-    const providerSource = finalSource === "jev-fallback" ? "jev" : finalSource === "jev" || finalSource === "gpt" ? finalSource : undefined;
+    const providerSource = finalSource === "jev-fallback" || finalSource === "jev"
+      ? "jev"
+      : finalSource === "gemini-decision-fallback" || finalSource === "gemini-decision"
+        ? "primary"
+        : finalSource === "gpt"
+          ? "gpt"
+          : undefined;
     const sourceRecord = providerSource && diagnosticProviderMetadata[providerSource] && typeof diagnosticProviderMetadata[providerSource] === "object" ? diagnosticProviderMetadata[providerSource] : undefined;
     const sourceMetadata = sourceRecord?.metadata && typeof sourceRecord.metadata === "object" && !Array.isArray(sourceRecord.metadata) ? sourceRecord.metadata : sourceRecord;
     const hasProviderIdentity = (value) => value && typeof value === "object" && (value.provider != null || value.providerId != null || value.modelId != null || value.model != null || value.requestedModel != null);
@@ -38,7 +44,7 @@ export const decisionTableRendererJs = String.raw`
     const totalTokens = inputTokens == null && outputTokens == null ? "—" : String((inputTokens || 0) + (outputTokens || 0));
     const provider = selectedProviderMetadata.provider ?? selectedProviderMetadata.providerId ?? "—";
     const model = selectedProviderMetadata.modelId ?? selectedProviderMetadata.model ?? selectedProviderMetadata.requestedModel ?? "—";
-    const jev = diagnosticProviderMetadata.jev || {};
+    const jev = diagnosticProviderMetadata.primary || diagnosticProviderMetadata.jev || {};
     const confidence = diagnostics.confidence ?? jev.confidence;
     const probabilities = diagnostics.probabilities ?? jev.probabilities;
     const latency = selectedDebug.latencyMs ?? decision?.latencyMs;

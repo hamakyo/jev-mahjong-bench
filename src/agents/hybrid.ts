@@ -5,6 +5,7 @@ import type {
   GameDecisionInput,
   TokenUsage,
 } from "../types.js";
+import { GeminiDecisionAgent } from "./gemini-decision.js";
 import { GptAgent } from "./gpt.js";
 import { JevAgent } from "./jev.js";
 import type { MahjongAgent } from "./agent.js";
@@ -12,9 +13,22 @@ import { inspectGameDecisionInput } from "../game/input.js";
 import type { ProviderCallRecord, ProviderRequestError } from "../providers/types.js";
 
 export const DEFAULT_HYBRID_THRESHOLD = 0.75;
+export type HybridPrimaryAgentId = "jev" | "gemini-decision";
+export const DEFAULT_HYBRID_PRIMARY: HybridPrimaryAgentId = "jev";
+
+export function validateHybridPrimary(value: string): HybridPrimaryAgentId {
+  const normalized = value.trim();
+  if (normalized === "jev" || normalized === "gemini-decision") return normalized;
+  throw new Error(`Invalid hybrid primary "${value}"; expected jev or gemini-decision`);
+}
+
+export function hybridAgentId(threshold: number, primaryId: HybridPrimaryAgentId = DEFAULT_HYBRID_PRIMARY): string {
+  return primaryId === "jev" ? `hybrid@${threshold}` : `hybrid:${primaryId}@${threshold}`;
+}
 
 export interface HybridAgentSpec {
   name: "hybrid";
+  primary?: HybridPrimaryAgentId;
   threshold?: number;
   explicitThreshold: boolean;
 }
@@ -22,14 +36,44 @@ export interface HybridAgentSpec {
 /** Parse the public agent spelling used by both benchmark and tournament CLIs. */
 export function parseHybridAgentSpec(value: string): HybridAgentSpec | undefined {
   if (value === "hybrid") return { name: "hybrid", explicitThreshold: false };
-  if (!value.startsWith("hybrid@")) return undefined;
-  const rawThreshold = value.slice("hybrid@".length);
+  if (!value.startsWith("hybrid@") && !value.startsWith("hybrid:")) return undefined;
+
+  let rest = value.slice("hybrid".length);
+  let primary: HybridPrimaryAgentId | undefined;
+  if (rest.startsWith(":")) {
+    rest = rest.slice(1);
+    const atIndex = rest.indexOf("@");
+    const rawPrimary = atIndex >= 0 ? rest.slice(0, atIndex) : rest;
+    if (!rawPrimary) throw new Error(`Invalid hybrid agent "${value}"; expected hybrid:<primary> or hybrid:<primary>@<threshold>`);
+    primary = validateHybridPrimary(rawPrimary);
+    rest = atIndex >= 0 ? rest.slice(atIndex) : "";
+  }
+  if (!rest) {
+    return { name: "hybrid", ...(primary ? { primary } : {}), explicitThreshold: false };
+  }
+  if (!rest.startsWith("@")) {
+    throw new Error(`Invalid hybrid agent "${value}"; expected hybrid@<threshold>`);
+  }
+  const rawThreshold = rest.slice(1);
   if (!rawThreshold) throw new Error(`Invalid hybrid agent "${value}"; expected hybrid@<threshold>`);
   const threshold = Number(rawThreshold);
   if (!Number.isFinite(threshold)) {
     throw new Error(`Invalid hybrid agent "${value}"; threshold must be a finite number`);
   }
-  return { name: "hybrid", threshold: validateHybridThreshold(threshold), explicitThreshold: true };
+  return {
+    name: "hybrid",
+    ...(primary ? { primary } : {}),
+    threshold: validateHybridThreshold(threshold),
+    explicitThreshold: true,
+  };
+}
+
+export function isHybridAgentSpec(value: string): boolean {
+  try {
+    return parseHybridAgentSpec(value.trim()) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 export interface HybridProviderRecord {
@@ -46,13 +90,23 @@ export type HybridTraceProviderRecord = HybridProviderRecord & {
   probabilities?: Record<string, number>;
 };
 
+export type HybridFinalSource =
+  | "jev"
+  | "gemini-decision"
+  | "gpt"
+  | "jev-fallback"
+  | "gemini-decision-fallback"
+  | "error";
+
 export interface HybridTrace {
   threshold: number;
-  jev: HybridTraceProviderRecord;
+  primaryId?: HybridPrimaryAgentId;
+  primary?: HybridTraceProviderRecord;
+  jev?: HybridTraceProviderRecord;
   gpt?: HybridTraceProviderRecord;
   escalated: boolean;
   escalationReason?: string;
-  finalSource?: HybridMetadata["finalSource"];
+  finalSource?: HybridFinalSource;
   finalAction?: string;
 }
 
@@ -60,11 +114,13 @@ export type HybridTraceCallback = (trace: HybridTrace) => void;
 
 export interface HybridMetadata {
   threshold: number;
-  jev: HybridProviderRecord;
+  primaryId?: HybridPrimaryAgentId;
+  primary?: HybridProviderRecord;
+  jev?: HybridProviderRecord;
   escalated: boolean;
   escalationReason?: string;
   gpt?: HybridProviderRecord;
-  finalSource: "jev" | "gpt" | "jev-fallback" | "error";
+  finalSource: HybridFinalSource;
   finalAction?: string;
   error?: string;
 }
@@ -74,7 +130,9 @@ export interface HybridProvider<T> {
 }
 
 export interface HybridProviderCalls<T> {
-  jev: (input: T, signal?: AbortSignal) => Promise<AgentDecision>;
+  primaryId?: HybridPrimaryAgentId;
+  primary?: (input: T, signal?: AbortSignal) => Promise<AgentDecision>;
+  jev?: (input: T, signal?: AbortSignal) => Promise<AgentDecision>;
   gpt: (input: T, signal?: AbortSignal) => Promise<AgentDecision>;
 }
 
@@ -137,9 +195,10 @@ function errorMetadata(value: unknown): Record<string, unknown> | undefined {
 function providerCallsFromHybridMetadata(metadata: Record<string, unknown> | undefined): ProviderCallRecord[] | undefined {
   const hybrid = metadata?.hybrid;
   if (!hybrid || typeof hybrid !== "object" || Array.isArray(hybrid)) return undefined;
+  const hybridRecord = hybrid as Record<string, unknown>;
   const calls: ProviderCallRecord[] = [];
-  for (const provider of ["jev", "gpt"] as const) {
-    const record = (hybrid as Record<string, unknown>)[provider];
+  const primaryRecord = hybridRecord.primary ?? hybridRecord.jev;
+  for (const record of [primaryRecord, hybridRecord.gpt]) {
     if (!record || typeof record !== "object" || Array.isArray(record)) continue;
     const providerCalls = (record as Record<string, unknown>).providerCalls;
     if (Array.isArray(providerCalls)) calls.push(...structuredClone(providerCalls) as ProviderCallRecord[]);
@@ -147,17 +206,24 @@ function providerCallsFromHybridMetadata(metadata: Record<string, unknown> | und
   return calls.length ? calls : undefined;
 }
 
+function primaryFields<T>(primaryId: HybridPrimaryAgentId, record: T): { primaryId: HybridPrimaryAgentId; primary?: T; jev?: T } {
+  return primaryId === "jev"
+    ? { primaryId, jev: record }
+    : { primaryId, primary: record };
+}
+
 function hybridFailure(
   message: string,
   threshold: number,
-  jev: HybridProviderRecord,
+  primaryId: HybridPrimaryAgentId,
+  primary: HybridProviderRecord,
   gpt: HybridProviderRecord,
   escalationReason: string | undefined,
 ): Error {
   const error = new Error(message);
   const metadata: HybridMetadata = {
     threshold,
-    jev,
+    ...primaryFields(primaryId, primary),
     escalated: true,
     ...(escalationReason ? { escalationReason } : {}),
     gpt,
@@ -184,7 +250,7 @@ function traceRecord(record: HybridProviderRecord, decision: AgentDecision | und
   };
 }
 
-/** Run one Jev/GPT decision and return provider-neutral Hybrid metadata. */
+/** Run one primary/fallback Hybrid decision and return provider-neutral Hybrid metadata. */
 export async function runHybridDecision<T>(
   input: T,
   legalActions: string[],
@@ -196,62 +262,74 @@ export async function runHybridDecision<T>(
   validateHybridThreshold(threshold);
   if (signal?.aborted) throw new Error("agent call aborted");
 
-  const jevStarted = performance.now();
-  let jevDecision: AgentDecision | undefined;
-  let jevError: string | undefined;
-  let jevFailureMetadata: Record<string, unknown> | undefined;
-  let jevFailureProviderCalls: ProviderCallRecord[] | undefined;
+  const primaryId = calls.primaryId ?? DEFAULT_HYBRID_PRIMARY;
+  const primaryCall = calls.primary ?? calls.jev;
+  if (!primaryCall) throw new Error("Hybrid decision requires a primary provider call");
+
+  const primaryStarted = performance.now();
+  let primaryDecision: AgentDecision | undefined;
+  let primaryError: string | undefined;
+  let primaryFailureMetadata: Record<string, unknown> | undefined;
+  let primaryFailureProviderCalls: ProviderCallRecord[] | undefined;
   try {
-    jevDecision = await calls.jev(input, signal);
+    primaryDecision = await primaryCall(input, signal);
   } catch (error) {
-    jevError = errorText(error);
-    jevFailureMetadata = errorMetadata(error);
+    primaryError = errorText(error);
+    primaryFailureMetadata = errorMetadata(error);
     if (error && typeof error === "object" && "providerCall" in error) {
-      jevFailureProviderCalls = [structuredClone((error as ProviderRequestError).providerCall)];
+      primaryFailureProviderCalls = [structuredClone((error as ProviderRequestError).providerCall)];
     }
   }
-  const jevLatency = performance.now() - jevStarted;
-  const jevRecord = providerRecord(jevDecision, jevLatency, jevError, jevFailureMetadata, jevFailureProviderCalls);
-  const jevLegal = typeof jevDecision?.action === "string" && legalActions.includes(jevDecision.action);
-  const confidence = jevDecision?.confidence;
+  const primaryLatency = performance.now() - primaryStarted;
+  const primaryRecord = providerRecord(
+    primaryDecision,
+    primaryLatency,
+    primaryError,
+    primaryFailureMetadata,
+    primaryFailureProviderCalls,
+  );
+  const primaryLegal = typeof primaryDecision?.action === "string" && legalActions.includes(primaryDecision.action);
+  const confidence = primaryDecision?.confidence;
   const confidenceValid = typeof confidence === "number" && Number.isFinite(confidence) && confidence >= 0 && confidence <= 1;
 
   let escalationReason: string | undefined;
-  if (jevError) escalationReason = "jev-error";
-  else if (!jevLegal) escalationReason = "illegal-jev-action";
+  if (primaryError) escalationReason = `${primaryId}-error`;
+  else if (!primaryLegal) escalationReason = `illegal-${primaryId}-action`;
   else if (typeof confidence !== "number") escalationReason = "missing-confidence";
   else if (!confidenceValid) escalationReason = "invalid-confidence";
   else if (confidence < threshold) escalationReason = "below-threshold";
 
+  const primaryTrace = traceRecord(primaryRecord, primaryDecision);
   emitTrace(trace, {
     threshold,
-    jev: traceRecord(jevRecord, jevDecision),
+    ...primaryFields(primaryId, primaryTrace),
     escalated: Boolean(escalationReason),
     ...(escalationReason ? { escalationReason } : {}),
   });
 
-  if (!escalationReason && jevDecision) {
-    const finalConfidence = publicConfidence(jevDecision.confidence);
+  if (!escalationReason && primaryDecision) {
+    const finalConfidence = publicConfidence(primaryDecision.confidence);
     const metadata: HybridMetadata = {
       threshold,
-      jev: jevRecord,
+      ...primaryFields(primaryId, primaryRecord),
       escalated: false,
-      finalSource: "jev",
-      finalAction: jevDecision.action,
+      finalSource: primaryId,
+      finalAction: primaryDecision.action,
     };
     emitTrace(trace, {
       threshold,
-      jev: traceRecord(jevRecord, jevDecision),
+      ...primaryFields(primaryId, primaryTrace),
       escalated: false,
-      finalSource: "jev",
-      finalAction: jevDecision.action,
+      finalSource: primaryId,
+      finalAction: primaryDecision.action,
     });
     return {
-      action: jevDecision.action,
-      ...(jevDecision.probabilities ? { probabilities: jevDecision.probabilities } : {}),
+      action: primaryDecision.action,
+      ...(primaryDecision.probabilities ? { probabilities: primaryDecision.probabilities } : {}),
       ...(finalConfidence !== undefined ? { confidence: finalConfidence } : {}),
-      usage: usage(jevDecision.usage),
-      ...(jevRecord.providerCalls ? { providerCalls: structuredClone(jevRecord.providerCalls) } : {}),
+      usage: usage(primaryDecision.usage),
+      ...(primaryDecision.normalizedUsage ? { normalizedUsage: structuredClone(primaryDecision.normalizedUsage) } : {}),
+      ...(primaryRecord.providerCalls ? { providerCalls: structuredClone(primaryRecord.providerCalls) } : {}),
       metadata: { hybrid: metadata },
     };
   }
@@ -260,13 +338,13 @@ export async function runHybridDecision<T>(
     const gptRecord = providerRecord(undefined, 0, "agent call aborted");
     emitTrace(trace, {
       threshold,
-      jev: traceRecord(jevRecord, jevDecision),
+      ...primaryFields(primaryId, primaryTrace),
       escalated: true,
       ...(escalationReason ? { escalationReason } : {}),
       gpt: gptRecord,
       finalSource: "error",
     });
-    const aborted = hybridFailure("agent call aborted", threshold, jevRecord, gptRecord, escalationReason);
+    const aborted = hybridFailure("agent call aborted", threshold, primaryId, primaryRecord, gptRecord, escalationReason);
     aborted.name = "AbortError";
     throw aborted;
   }
@@ -287,13 +365,13 @@ export async function runHybridDecision<T>(
   const gptRecord = providerRecord(gptDecision, performance.now() - gptStarted, gptError, gptFailureMetadata, gptFailureProviderCalls);
   emitTrace(trace, {
     threshold,
-    jev: traceRecord(jevRecord, jevDecision),
+    ...primaryFields(primaryId, primaryTrace),
     escalated: true,
     ...(escalationReason ? { escalationReason } : {}),
     gpt: traceRecord(gptRecord, gptDecision),
   });
   if (signal?.aborted) {
-    const aborted = hybridFailure("agent call aborted", threshold, jevRecord, gptRecord, escalationReason);
+    const aborted = hybridFailure("agent call aborted", threshold, primaryId, primaryRecord, gptRecord, escalationReason);
     aborted.name = "AbortError";
     throw aborted;
   }
@@ -302,7 +380,7 @@ export async function runHybridDecision<T>(
     const finalConfidence = publicConfidence(gptDecision.confidence);
     const metadata: HybridMetadata = {
       threshold,
-      jev: jevRecord,
+      ...primaryFields(primaryId, primaryRecord),
       escalated: true,
       ...(escalationReason ? { escalationReason } : {}),
       gpt: gptRecord,
@@ -311,7 +389,7 @@ export async function runHybridDecision<T>(
     };
     emitTrace(trace, {
       threshold,
-      jev: traceRecord(jevRecord, jevDecision),
+      ...primaryFields(primaryId, primaryTrace),
       escalated: true,
       ...(escalationReason ? { escalationReason } : {}),
       gpt: traceRecord(gptRecord, gptDecision),
@@ -322,39 +400,40 @@ export async function runHybridDecision<T>(
       action: gptDecision.action,
       ...(gptDecision.probabilities ? { probabilities: gptDecision.probabilities } : {}),
       ...(finalConfidence !== undefined ? { confidence: finalConfidence } : {}),
-      usage: sumUsage(jevDecision?.usage, gptDecision.usage),
-      ...(jevRecord.providerCalls || gptRecord.providerCalls ? { providerCalls: [...(jevRecord.providerCalls ?? []), ...(gptRecord.providerCalls ?? [])] } : {}),
+      usage: sumUsage(primaryDecision?.usage, gptDecision.usage),
+      ...(primaryRecord.providerCalls || gptRecord.providerCalls ? { providerCalls: [...(primaryRecord.providerCalls ?? []), ...(gptRecord.providerCalls ?? [])] } : {}),
       metadata: { hybrid: metadata },
     };
   }
 
-  if (jevLegal && jevDecision) {
-    const finalConfidence = publicConfidence(jevDecision.confidence);
+  if (primaryLegal && primaryDecision) {
+    const finalConfidence = publicConfidence(primaryDecision.confidence);
     const fallbackError = gptError ?? "GPT returned an illegal action";
+    const fallbackSource: HybridFinalSource = `${primaryId}-fallback`;
     const metadata: HybridMetadata = {
       threshold,
-      jev: jevRecord,
+      ...primaryFields(primaryId, primaryRecord),
       escalated: true,
       ...(escalationReason ? { escalationReason } : {}),
       gpt: { ...gptRecord, error: fallbackError },
-      finalSource: "jev-fallback",
-      finalAction: jevDecision.action,
+      finalSource: fallbackSource,
+      finalAction: primaryDecision.action,
     };
     emitTrace(trace, {
       threshold,
-      jev: traceRecord(jevRecord, jevDecision),
+      ...primaryFields(primaryId, primaryTrace),
       escalated: true,
       ...(escalationReason ? { escalationReason } : {}),
       gpt: { ...traceRecord(gptRecord, gptDecision), error: fallbackError },
-      finalSource: "jev-fallback",
-      finalAction: jevDecision.action,
+      finalSource: fallbackSource,
+      finalAction: primaryDecision.action,
     });
     return {
-      action: jevDecision.action,
-      ...(jevDecision.probabilities ? { probabilities: jevDecision.probabilities } : {}),
+      action: primaryDecision.action,
+      ...(primaryDecision.probabilities ? { probabilities: primaryDecision.probabilities } : {}),
       ...(finalConfidence !== undefined ? { confidence: finalConfidence } : {}),
-      usage: sumUsage(jevDecision.usage, gptDecision?.usage),
-      ...(jevRecord.providerCalls || gptRecord.providerCalls ? { providerCalls: [...(jevRecord.providerCalls ?? []), ...(gptRecord.providerCalls ?? [])] } : {}),
+      usage: sumUsage(primaryDecision.usage, gptDecision?.usage),
+      ...(primaryRecord.providerCalls || gptRecord.providerCalls ? { providerCalls: [...(primaryRecord.providerCalls ?? []), ...(gptRecord.providerCalls ?? [])] } : {}),
       metadata: { hybrid: metadata },
     };
   }
@@ -362,26 +441,34 @@ export async function runHybridDecision<T>(
   const failure = gptError ?? "GPT returned an illegal action";
   emitTrace(trace, {
     threshold,
-    jev: traceRecord(jevRecord, jevDecision),
+    ...primaryFields(primaryId, primaryTrace),
     escalated: true,
     ...(escalationReason ? { escalationReason } : {}),
     gpt: traceRecord(gptRecord, gptDecision),
     finalSource: "error",
   });
-  throw hybridFailure(`Hybrid decision failed: ${failure}`, threshold, jevRecord, gptRecord, escalationReason);
+  throw hybridFailure(`Hybrid decision failed: ${failure}`, threshold, primaryId, primaryRecord, gptRecord, escalationReason);
 }
 
 export class HybridAgent implements MahjongAgent {
   readonly id: string;
+  readonly primaryId: HybridPrimaryAgentId;
   private readonly threshold: number;
-  private readonly jev: JevAgent;
+  private readonly primary: MahjongAgent;
   private readonly gpt: MahjongAgent;
   lastProviderCalls: ProviderCallRecord[] | undefined;
 
-  constructor(threshold = DEFAULT_HYBRID_THRESHOLD, jev?: JevAgent, gpt?: MahjongAgent) {
+  constructor(
+    threshold = DEFAULT_HYBRID_THRESHOLD,
+    primary?: MahjongAgent,
+    gpt?: MahjongAgent,
+    primaryId?: HybridPrimaryAgentId,
+  ) {
     this.threshold = validateHybridThreshold(threshold);
-    this.id = `hybrid@${this.threshold}`;
-    this.jev = jev ?? new JevAgent();
+    this.primaryId = primaryId
+      ?? (primary?.id === "gemini-decision" ? "gemini-decision" : DEFAULT_HYBRID_PRIMARY);
+    this.id = hybridAgentId(this.threshold, this.primaryId);
+    this.primary = primary ?? (this.primaryId === "gemini-decision" ? new GeminiDecisionAgent() : new JevAgent());
     this.gpt = gpt ?? new GptAgent();
   }
 
@@ -389,7 +476,8 @@ export class HybridAgent implements MahjongAgent {
     this.lastProviderCalls = undefined;
     try {
       const result = await runHybridDecision(sample, sample.legalActions, this.threshold, {
-        jev: (input, providerSignal) => this.jev.decide(input, providerSignal),
+        primaryId: this.primaryId,
+        primary: (input, providerSignal) => this.primary.decide(input, providerSignal),
         gpt: (input, providerSignal) => this.gpt.decide(input, providerSignal),
       }, signal);
       this.lastProviderCalls = result.providerCalls?.map((call) => structuredClone(call));
@@ -402,12 +490,15 @@ export class HybridAgent implements MahjongAgent {
   }
 
   async close(): Promise<void> {
+    await this.primary.close?.();
     await this.gpt.close?.();
   }
 }
 
 export interface HybridGameProviders {
-  jev: HybridProvider<GameDecisionInput>;
+  primaryId?: HybridPrimaryAgentId;
+  primary?: HybridProvider<GameDecisionInput>;
+  jev?: HybridProvider<GameDecisionInput>;
   gpt: HybridProvider<GameDecisionInput>;
 }
 
@@ -419,8 +510,11 @@ export function hybridGameDecision(
   trace?: HybridTraceCallback,
 ): Promise<AgentDecision> {
   inspectGameDecisionInput(input);
+  const primaryProvider = providers.primary ?? providers.jev;
+  if (!primaryProvider) throw new Error("Hybrid game decision requires a primary provider");
   return runHybridDecision(input, input.legalActions.map((action) => action.id), threshold, {
-    jev: (value, providerSignal) => providers.jev.decide(value, providerSignal),
+    ...(providers.primaryId ? { primaryId: providers.primaryId } : {}),
+    primary: (value, providerSignal) => primaryProvider.decide(value, providerSignal),
     gpt: (value, providerSignal) => providers.gpt.decide(value, providerSignal),
   }, signal, trace);
 }

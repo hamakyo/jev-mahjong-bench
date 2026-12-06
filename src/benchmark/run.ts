@@ -29,9 +29,10 @@ function providerCallsFromError(error: unknown): ProviderCallRecord[] | undefine
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
   const hybrid = (metadata as Record<string, unknown>).hybrid;
   if (!hybrid || typeof hybrid !== "object" || Array.isArray(hybrid)) return undefined;
+  const hybridRecord = hybrid as Record<string, unknown>;
   const calls: ProviderCallRecord[] = [];
-  for (const provider of ["jev", "gpt"] as const) {
-    const record = (hybrid as Record<string, unknown>)[provider];
+  const primaryRecord = hybridRecord.primary ?? hybridRecord.jev;
+  for (const record of [primaryRecord, hybridRecord.gpt]) {
     if (!record || typeof record !== "object" || Array.isArray(record)) continue;
     const providerCalls = (record as Record<string, unknown>).providerCalls;
     if (!Array.isArray(providerCalls)) continue;

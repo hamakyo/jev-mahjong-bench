@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve as resolvePath } from "node:path";
 import { parseDocument } from "yaml";
 import { canonicalJson } from "../mjai/tiles.js";
+import { isHybridAgentSpec } from "../agents/hybrid.js";
 import {
   ENV_NAME_RE,
   RESERVED_MODEL_IDS,
@@ -247,7 +248,13 @@ export class ModelRegistry {
 
   validateSelected(ids: readonly string[], requireEnvironment = true): void {
     for (const id of ids) {
-      if (id === "jev" || id === "mortal" || id === "random" || id === "hybrid" || /^hybrid@(?:0|1|0?\.\d+)$/.test(id)) continue;
+      if (id === "jev" || id === "mortal" || id === "random" || isHybridAgentSpec(id)) continue;
+      if (id === "gemini-decision") {
+        if (requireEnvironment && !process.env.GEMINI_API_KEY) {
+          throw new Error(`Environment variable GEMINI_API_KEY is required for model "${id}"`);
+        }
+        continue;
+      }
       const model = this.resolve(id);
       if (!requireEnvironment) continue;
       const required = [model.apiKeyEnv, ...Object.values(model.headers ?? {}).map((header) => header.env)];

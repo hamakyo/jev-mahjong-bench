@@ -8,10 +8,10 @@ import type { RunRecord, RunStore, RunType } from "../server/run-store.js";
 const execFileAsync = promisify(execFile);
 const SAFE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SECRET_KEY = /(?:api.?key|secret|password|authorization|headers?|access.?token|refresh.?token)/i;
-const SECRET_VALUE = /(?:\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{10,}|\bAKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+const SECRET_VALUE = /(?:\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]{10,}|\bAIza[0-9A-Za-z_-]{20,}|\bAKIA[A-Z0-9]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
 const SAFE_CONFIG_KEYS = [
   "agents", "seats", "games", "pairedRuns", "mode", "rule", "seed", "seatPolicy", "timeoutMs",
-  "dataset", "concurrency", "thresholds", "hybridThreshold", "hybridFallback", "models", "pricing", "mortalConfig",
+  "dataset", "concurrency", "thresholds", "hybridThreshold", "hybridPrimary", "hybridFallback", "models", "pricing", "mortalConfig",
 ] as const;
 
 export interface PublishedDataset {
