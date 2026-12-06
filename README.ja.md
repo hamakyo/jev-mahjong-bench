@@ -1,6 +1,10 @@
+<div align="center">
+
 # jev-mahjong-bench
 
-**Jev / GPT / Mortal / Hybrid のための再現可能なリーチ麻雀ベンチマーク**
+**Decision API 3社・汎用LLM・Hybrid・Mortal のためのリーチ麻雀意思決定ベンチマーク＆4人対局ハーネス**
+
+Decision API 3社（Jev / Gemini Decision 1 / OpenAI GPT-6 Luna）・汎用LLM（OpenAI / Anthropic / DeepSeek / OpenAI互換）・確信度ゲート付きHybrid・Mortalを、同一の麻雀局面と条件を揃えた4人対局で再現可能に比較します。
 
 [![CI](https://github.com/hamakyo/jev-mahjong-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/hamakyo/jev-mahjong-bench/actions/workflows/ci.yml)
 [![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -11,112 +15,205 @@
 
 [English](README.md)
 
+</div>
+
 ## 概要
 
-同じ麻雀局面・合法手集合を Jev、GPT、Mortal、Random、Hybrid に与え、
-打牌判断と完全対局の品質・速度・コストを再現可能な形で比較します。
-MJAI JSONL を共通入力とし、Node.js 側は pnpm、RiichiEnv 連携を含む Python
-側は uv で管理します。RiichiEnv は `0.4.10` に固定しています。
+`jev-mahjong-bench` は、MJAI JSONL を共通フォーマットとして2段階でリーチ麻雀エージェントを評価します。
 
-主な機能は次のとおりです。
+1. **判断ベンチマーク**：単一の麻雀局面と合法打牌の閉集合を与え、各エージェントに1つの合法打牌を選ばせます。
+2. **4人完全対局ハーネス**：長寿命 Python ブリッジ経由で `RiichiEnv 0.4.10` を駆動し、捨て牌・鳴き（チー/ポン/カン）・立直・ロン/ツモ・パスを含む4人対局、ペア対局、ライブ観戦、オフラインリプレイ、動画書き出しを行います。
 
-- MJAI実牌譜からのDecisionSample生成、検証、統計出力
-- Mortalを外部JSONL subprocessとして使う参照方策
-- Jev / GPT / Mortal / Randomによる4人完全対局
-- seedと席順を揃えたpaired tournament、局単位成績、ペア差分、95%区間
-- Jevの確信度に応じてGPTへエスカレーションするHybridと閾値スイープ
+| 指標 | 意味 |
+| --- | --- |
+| 成功率 | エージェントまたはAPIエラーなしで応答を完了した割合 |
+| 合法手率 | 返却された行動が `legalActions` に含まれた割合 |
+| 参照一致率 + 95%信頼区間 | 任意の `referenceAction` との一致率と Wilson スコア95%信頼区間（`exactMatchRateCi95`） |
+| ペア有意差検定 | 参照ラベル付きサンプルで2体以上を比較する両側正確 McNemar 検定（`pairwiseComparisons`） |
+| タグ別内訳 | サンプルに `tags` がある場合の局面別指標（`tagBreakdown`） |
+| 平均 / p50 / p95 レイテンシ | 判断1回あたりの実測応答時間 |
+| 平均確信度 | エージェントが返す確信度（取得可能な場合） |
+| Reference ECE | 参照一致率に対する確信度の校正誤差 |
+| Brier score | 全合法手の確率分布の品質（取得可能な場合） |
+| トークン使用量・コスト | 正規化された入力/出力/キャッシュ/推論トークン数と1判断あたりUSDコスト（`--pricing` 指定時） |
 
-`referenceAction` やMortalとの一致率は比較指標であり、数学的な正解率では
-ありません。
+> `referenceAction`（Mortal の出力を含む）は比較基準であり、数学的な正解ではありません。Mortal を参照にした場合は **Mortal agreement**（Mortal一致率）として報告し、混在ポリシーではポリシー内訳付きの **Reference agreement** として扱います。同梱の `datasets/sample.jsonl` はハーネス動作確認用のトイデータです。
+
+### 公平比較の原則
+
+1. すべてのエージェントに同一の局面と合法手の閉集合を渡す。
+2. 思考過程の説明は求めず、行動IDだけを返させる。
+3. モデルID・推論設定・価格スナップショット・seed・ルール・席順を成果物へ固定記録する。
+4. 並列数自体が検証対象でない限り、速度比較は `--concurrency 1` で行う。
+5. 平均値だけでなく分布（`p50`/`p95`）と不確実性区間を報告する。
+6. 本格的な実験ではプロバイダ／ネットワーク遅延とモデル遅延を分けて解釈する。
+7. Decision API の確信度はそのまま評価し、汎用LLMに根拠のない確信度を捏造しない。
+
+### アーキテクチャ
+
+```text
+RiichiEnv自己対局 / MJAI JSONL -> uv generator または importer -> DecisionSample JSONL
+                                                                        |
+                                                                        v
+判断ベンチマーク実行器（逐次保存・--resume・--max-cost-usd・--rpm/--agent-rpm）
+    +-- Decision API 3社（src/agents/decision-registry.ts）
+    |     +-- jev --------------> TypeSafe AI SDK（system-one / choice）
+    |     +-- gemini-decision --> Gemini Decisions API（gemini-decision-1）
+    |     +-- openai-decision --> OpenAI Decisions API（gpt-6-luna）
+    +-- 汎用LLM（models.yaml）
+    |     +-- gpt / openai -----> OpenAI Responses API（Structured Outputs）
+    |     +-- anthropic --------> Anthropic Messages API（select_action tool）
+    |     +-- openai-compatible > DeepSeek / OpenAI互換 Chat Completions（json|tool）
+    +-- HybridAgent ------------> Decision API 確信度ゲート -> 汎用LLMエスカレーション
+    +-- MortalAgent ------------> 外部 MJAI JSONL サブプロセス
+    +-- RandomAgent ------------> 決定論的オフラインベースライン
+    |
+    v
+records.jsonl + checkpoint.meta.json -> 集計・統計検定 -> report.json + report.md
+
+4人完全対局（uv RiichiEnv ブリッジ）：
+RiichiEnvBridge -> GameAgent 対局 -> tournament.json, games.jsonl, decisions.jsonl, games/*.mjai.jsonl, replay/
+                -> TournamentObserver -> 公開projector -> Snapshot/SSE -> ライブ観戦 / リプレイ / 動画出力
+                                      \-> debug projector -> ローカル診断画面
+
+統合ローカル Web UI（`pnpm web`）：
+ブラウザ <-> HTTP/SSE コントロールプレーン（127.0.0.1） -> 既存CLI実行 -> results/runs/<run-id>/
+```
 
 ## クイックスタート
 
-Node.js 20以上、pnpm 10以上、Python 3.11以上、uvが必要です。
+**Node.js 20以上**、**pnpm 10以上**（`package.json` で `10.34.5` を固定）、**Python 3.11以上**、**uv**（`pyproject.toml` / `uv.lock` で `RiichiEnv 0.4.10` を固定）が必要です。
 
 ```bash
 pnpm install
 pnpm check
+pnpm test:python
 pnpm bench:sample
 ```
 
-サンプルベンチマークはオフラインで実行できます。
+サンプルベンチマークと2種類のテストスイートは、APIキーなしで完全にオフライン実行できます。
 
-### 統合ローカルWeb UI
-
-実験管理用のローカルWeb UIを起動し、表示されたURLを開きます。
-
-```bash
-pnpm web -- --port 3001
-```
-
-次の起動スクリプトは`.env`を読み込み、Web UIを`http://127.0.0.1:3001`で
-起動します。接続先は`WEB_HOST`、ポートは`WEB_PORT`で変更できます。
-
-- macOS: `scripts/start-web-macos.command`をダブルクリック
-- Linux: `./scripts/start-web-linux.sh`を実行
-- Windows: `scripts\\start-web-windows.bat`をダブルクリック
-
-Web UIは別のベンチマーク実装を持たず、既存のCLI経路を起動します。Tournament、
-Decision benchmark、Hybrid sweepを作成でき、各Runの設定、状態、canonicalな結果、
-成果物、Live、Replayへの導線をRun詳細に集約します。subprocessのstdout/stderrログは
-Run metadataと同じディレクトリへ保存します。Run metadataは
-`results/runs/<run-id>/run.json`へ原子的に保存し、`--runs-dir <path>`で保存先を
-変更できます。Hybrid sweep formの既定候補はCLIと同じ
-`0.20,0.25,0.30,0.35,0.40,0.50`です。
-検索可能なRun履歴、互換Runの比較、最新結果のKPI、編集可能な実験テンプレート、
-公開済みベンチマーク画面も同じUIから利用できます。
-
-各Runには安定したconfig hashがあります。control planeの停止時に実行中だったRunは、
-再起動時にfailedとして明示されますが、ログと既存成果物は保持します。既定のbind先は
-`127.0.0.1`で認証機能はないため、信頼できないネットワークへ公開しないでください。
-
-APIは`GET/POST /api/runs`、`GET /api/runs/:runId`、Run単位の`report`、
-`artifacts`、`artifact?path=...`、`games`、`cancel`、`replay`、明示的な`publish`を
-提供します。リサーチ概要、比較、テンプレート、公開済みベンチマークの読み取りAPIも
-あります。
-Live用には`snapshot`、`events`、`control`、`control/pause`、`control/resume`、
-`control/step`があります。`GET /api/models`が返すのはprovider/model ID、credential
-設定有無などの安全なmetadataだけで、credential値は返しません。
-
-生成したRunは`results/`に置かれ、Gitから除外されます。完了RunをGit管理する集計記録へ
-明示的に昇格するには、Run詳細画面または次のコマンドを使います。
-
-```bash
-pnpm benchmark:publish -- --run-id <run-id> --category providers --slug jev-vs-gpt
-```
-
-命名、保持、secret対策、raw artifactの外部保管方針は
-[`benchmarks/README.md`](benchmarks/README.md)を参照してください。
-
-## 判断ベンチマーク
+実APIプロバイダを使う場合は `.env.example` を `.env` にコピーし、利用するキーだけを設定します（`.env` は絶対にコミットしないでください）。
 
 ```bash
 cp .env.example .env
-# TYPESAFE_API_KEY・GEMINI_API_KEY・OPENAI_API_KEY のうち使うものを設定する
+# .env を編集し TYPESAFE_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY のうち使うものを設定
 set -a && source .env && set +a
+```
 
+## 対応エージェントとプロバイダ
+
+### Decision API 3社
+
+麻雀の打牌・行動選択は合法手の閉集合から1手を選ぶタスクであり、Decision API と直接噛み合います。`jev`・`gemini-decision`・`openai-decision` は共通レジストリ [`src/agents/decision-registry.ts`](src/agents/decision-registry.ts) で一元管理しています。
+
+| エージェントID | プロバイダ | エンドポイント / SDK | 既定モデル | モデル環境変数 | APIキー環境変数 | 任意環境変数 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `jev` | TypeSafe AI | `@typesafe-ai/sdk`（`systemOne` / `choice`） | `system-one` | `TYPESAFE_MODEL`（フォールバック `TYPESAFE_DEFAULT_MODEL`） | `TYPESAFE_API_KEY` | `TYPESAFE_REASONING_EFFORT`（`default`） |
+| `gemini-decision` | Google Gemini | `POST /v1beta/decisions`（`type: "choice"`） | `gemini-decision-1` | `GEMINI_DECISION_MODEL` | `GEMINI_API_KEY` | `GEMINI_DECISIONS_BASE_URL` |
+| `openai-decision` | OpenAI | `POST /v1/decisions`（`type: "choice"`） | `gpt-6-luna` | `OPENAI_DECISION_MODEL` | `OPENAI_API_KEY` | `OPENAI_DECISIONS_BASE_URL` |
+
+3社とも選択結果 `action`、各合法手の `probabilities`、校正された `confidence`、`normalizedUsage`、`providerCalls` を返します。合法手が1手だけの局面ではAPIを呼び出さずローカルで即座にその1手を返します。
+
+### 汎用LLMとプラガブルなモデルレジストリ
+
+組み込みの `gpt` は OpenAI Responses API の Structured Outputs を使います（既定モデル `gpt-5.6-luna`、`OPENAI_MODEL`、`OPENAI_REASONING_EFFORT=none`）。
+
+エージェントクラスを増やさずに他の汎用LLMを追加するには、[`models.example.yaml`](models.example.yaml) を `models.yaml` にコピーして参照先のAPIキー環境変数を設定し、`--models models.yaml` を指定します。
+
+- **OpenAI Responses**（`provider: openai`）：`gptluna`・`openai-luna`（`gpt-5.6-luna`、`reasoningEffort` 対応）
+- **Anthropic Messages**（`provider: anthropic`）：`claude-sonnet`（`claude-sonnet-4-20250514`、`select_action` ツール使用）
+- **OpenAI互換 Chat Completions**（`provider: openai-compatible`、`requestMode: json|tool`）：
+  - `deepseek`：`model: deepseek-flash`（`https://api.deepseek.com/v1`、`DEEPSEEK_API_KEY`）
+  - `deepseek-pro`：`model: deepseek-v4-pro`（`https://api.deepseek.com/v1`、`DEEPSEEK_API_KEY`）
+  - `compatible-tool`：`requestMode: tool` と環境変数参照ヘッダの例
+
+```bash
 pnpm bench -- \
-  --agents jev,gemini-decision,openai-decision,gpt,hybrid,random \
-  --hybrid-threshold 0.75 \
+  --agents openai-luna,claude-sonnet,deepseek,deepseek-pro \
+  --models models.yaml \
   --pricing pricing.example.yaml \
   --dataset datasets/sample.jsonl \
+  --out results/providers
+
+pnpm tournament -- \
+  --seats jev,gptluna,claude-sonnet,deepseek \
+  --models models.yaml \
+  --games 4 \
+  --out results/llm-arena
+```
+
+`maxOutputTokens` は全汎用プロバイダ共通（既定 `128`）、`reasoningEffort` は OpenAI 定義のみ対応です。成果物にはレジストリハッシュ・プロンプト／スキーマバージョン・正規化入力バイト数・リクエストID・リトライ回数・共通usageを保存します。APIキーやカスタムヘッダの実値は保存せず、カスタムヘッダは環境変数名の参照のみ許可します。
+
+### 確信度ゲート付きHybrid
+
+Hybrid はまず一次の Decision API エージェント（既定 `jev`、`--hybrid-primary <jev|gemini-decision|openai-decision>` またはインライン指定 `hybrid:<primary>@<threshold>` で切替可能）を呼び出します。合法な一次手の確信度が閾値（既定 `0.75`）以上なら採用し、欠落・範囲外・閾値未満・非合法手の場合はフォールバックLLM（既定 `gpt`、`--hybrid-fallback <model-id>` で変更可）へ1回だけエスカレーションします。エスカレーションが失敗した場合は合法な一次手を明示的なフォールバックとして採用します。
+
+指定記法：`hybrid`、`hybrid@0.30`、`hybrid:gemini-decision`、`hybrid:gemini-decision@0.30`、`hybrid:openai-decision@0.75`。
+
+プロバイダを再呼び出しせずに閾値をオフライン校正するには `hybrid:sweep` を使います。
+
+```bash
+# 各サンプルで一次モデルとGPTを1回ずつ実行し、既定候補（0.20,0.25,0.30,0.35,0.40,0.50）を評価
+pnpm hybrid:sweep -- \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --hybrid-primary jev \
+  --out results/hybrid-sweep
+
+# 保存済み provider-calls.jsonl を再利用してAPI再呼び出しなしで別閾値を評価
+pnpm hybrid:sweep -- \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --cache-in results/hybrid-sweep/provider-calls.jsonl \
+  --thresholds 0.10,0.60,0.70 \
+  --out results/hybrid-sweep-re-eval
+```
+
+`hybrid:sweep` は全サンプルの物理収集コスト（`usage.physical`）と閾値ごとのエスカレーション推定コスト（`usage.estimatedByThreshold`）を分離し、`provider-calls.jsonl`、`hybrid-sweep.json`（確信度分布・フォールバック／エラー理由・パレートフロンティア）、`hybrid-sweep.md`、`decisions.jsonl` を出力します。
+
+held-out 校正実験では、`dataset:split` で `gameIdHash` 単位に calibration / evaluation を分離し、evaluation を見る前に calibration のパレートフロンティアから2候補以上を事前選択したうえで評価します。実測の校正記録は [`docs/hybrid-calibration.md`](docs/hybrid-calibration.md) を参照してください。
+
+### Mortal と Random
+
+- **`mortal`**：JSON設定ファイル（`--mortal-config mortal.json`）で指定した外部 MJAI JSONL サブプロセスとして実行します。`command` はシェルを介さない argv 配列、`{seat}` は座席番号へ置換され、`modelPath` は重みファイルを複製せず実行時に SHA-256 を記録します。並列実行は直列化（`concurrency=1`）され、ゲーム・座席ごとにプロセスを再利用して差分MJAIサフィックスのみ送信し、イベント順が戻った場合は再起動してprefixを再生します。非合法手・異常終了・タイムアウト・不正JSONは明示的エラーとして記録します。
+
+```json
+{
+  "command": ["/path/to/mortal", "--seat", "{seat}"],
+  "version": "mortal-v4",
+  "modelPath": "/models/mortal.pth",
+  "config": { "temperature": 0 }
+}
+```
+
+- **`random`**：`--seed`（既定 `42`）で再現可能なオフラインベースラインです。
+
+### 価格スナップショット
+
+`--pricing <path>` に固定の価格YAML（1,000トークンあたりまたは100万トークンあたりのUSD単価、[`pricing.example.yaml`](pricing.example.yaml) からコピー）を渡します。照合順は `modelId` → `providerId:model` → `model` です。単価が揃っていないモデルのコストは推測せず `undefined` にします。
+
+`pricing.example.yaml` の収録項目：
+
+- `gemini-decision-1`：入力 `$0.10 / 1M` tokens、出力 `$0`
+- `gpt-6-luna`：入力 `$0.10 / 1M` tokens、キャッシュ入力 `$0.01 / 1M` tokens、出力 `$0`
+- `deepseek-flash`：DeepSeek V4.1 Flash ピーク単価（入力 `$0.30` / 出力 `$1.20` / キャッシュヒット `$0.006` per 1M、オフピークは半額）
+- `deepseek-v4-pro`：DeepSeek V4 Pro ピーク単価（入力 `$1.32` / 出力 `$3.96` / キャッシュヒット `$0.044` per 1M、オフピークは半額）
+- `openai-luna`・`claude-sonnet`：記述例（予算ガードや公開前に最新の契約単価へ差し替えてください）
+- コメントアウトされた `jev:` 例：TypeSafe AI / Jev の契約単価を追記すると、Jev でも `costPerDecisionUsd` と `--max-cost-usd` が有効になります
+
+## 判断ベンチマークの実行
+
+Decision API 3社・汎用LLM・Hybrid・Random をまとめて実行する例：
+
+```bash
+pnpm bench -- \
+  --agents jev,gemini-decision,openai-decision,gpt,hybrid,hybrid:openai-decision@0.75,random \
+  --dataset datasets/sample.jsonl \
+  --hybrid-threshold 0.75 \
+  --pricing pricing.example.yaml \
   --out results/live
 ```
 
-GPT、OpenAI Decisions、Gemini Decisionsのモデル設定は環境変数で固定できます。
-
-```bash
-OPENAI_MODEL=gpt-5.6-luna
-OPENAI_REASONING_EFFORT=none
-OPENAI_DECISION_MODEL=gpt-6-luna
-# OPENAI_DECISIONS_BASE_URL=https://api.openai.com/v1
-GEMINI_DECISION_MODEL=gemini-decision-1
-# GEMINI_DECISIONS_BASE_URL=https://generativelanguage.googleapis.com
-```
-
-`jev`・`gemini-decision`・`openai-decision` は共通の DecisionProvider レジストリ（`src/agents/decision-registry.ts`）で管理されます。`gemini-decision` は Gemini Decisions API（`POST /v1beta/decisions`、`type: "choice"`）、`openai-decision` は OpenAI Decisions API（`POST /v1/decisions`、既定モデル `gpt-6-luna`、`type: "choice"`）を呼び出し、3社とも選択結果・各合法手の確率・確信度・`normalizedUsage`・`providerCalls` を返します。合法手が1手だけの局面ではAPIを呼ばず即座にその1手を返します。`pricing.example.yaml` には `gemini-decision-1`（入力 $0.10 / 1M tokens・出力 $0）と `gpt-6-luna`（入力 $0.10 / 1M tokens・キャッシュ入力 $0.01 / 1M tokens・出力 $0）の単価を含めています。`pricing.yaml` に `jev:` 単価を追記すると、Jev でも `costPerDecisionUsd` と `--max-cost-usd` 予算ガードが有効になります。
-
-3社比較（`jev` / `gemini-decision` / `openai-decision`）の例：
+Decision API 3社比較（`jev` / `gemini-decision` / `openai-decision`）の例：
 
 ```bash
 pnpm bench -- \
@@ -128,14 +225,14 @@ pnpm bench -- \
 
 ### 逐次保存・途中再開・予算上限・RPM制御
 
-判断ベンチマークは1問完了するごとに結果を `<out>/records.jsonl` へ逐次追記し、データセット整合性メタデータを `<out>/checkpoint.meta.json` に保存します。
+判断ベンチマークは1問完了するごとに `(agentId, sampleId)` の結果を `<out>/records.jsonl` へ逐次追記し、データセット整合性メタデータを `<out>/checkpoint.meta.json` に保存します。
 
-- `--resume`: 既存の `<out>/records.jsonl` を読み込み、成功済みの `(agentId, sampleId)` をスキップして未処理分と失敗行だけを再実行し、元のデータセット順で `report.json` / `report.md` を出力します。末尾の壊れたJSON行は安全に無視し、データセットの不一致は実行前に検出して停止します。
-- `--max-cost-usd <n>`（`--pricing <path>` 必須）: 1問ごとに推定コストを加算し、上限到達時点で未開始リクエストの起動を安全に停止します。完了済みレコードと途中停止メタデータ（`stoppedEarly`・`stopReason: "budget_exceeded"`・`budgetUsd`・`spentUsd`）を `report.json` / `report.md` に書き出すため、上限を引き上げて `--resume` でそのまま継続できます。
-- `--rpm <n>` / `--agent-rpm <agentId=n,...>`: `--concurrency > 1` の並列実行時でもエージェントごとの毎分リクエスト上限を超えないペースで送信します。
+- `--resume`：既存の `<out>/records.jsonl` を読み込み、成功済みの `(agentId, sampleId)` をスキップして未処理分と失敗行のみ再実行し、元データセット順で `report.json` / `report.md` を生成します。末尾の不完全なJSON行は安全に無視し、データセット不一致は実行前にエラーで停止します。
+- `--max-cost-usd <n>`（`--pricing <path>` 必須）：1問ごとに推定USDコストを加算し、上限到達時点で未開始リクエストの起動を停止します。完了済みレコードと途中停止メタデータ（`stoppedEarly`、`stopReason: "budget_exceeded"`、`budgetUsd`、`spentUsd`）を `report.json` / `report.md` に書き出すため、上限を引き上げて `--resume` で継続できます。
+- `--rpm <n>`・`--agent-rpm <agentId=n,...>`：`--concurrency > 1` の並列実行時でもエージェントごとの毎分リクエスト上限を超えないペースで送信します。
 
 ```bash
-# 予算上限・エージェント別RPM付きで実行
+# 予算上限とエージェント別RPM付きで実行
 pnpm bench -- \
   --agents jev,gemini-decision,openai-decision \
   --dataset datasets/tenhou-mortal.jsonl \
@@ -146,7 +243,7 @@ pnpm bench -- \
   --agent-rpm gemini-decision=1200,openai-decision=500,jev=60 \
   --out results/decisions-3way
 
-# 中断や予算到達後に上限を上げて途中から再開
+# 中断または予算到達後に上限を引き上げて途中再開
 pnpm bench -- \
   --agents jev,gemini-decision,openai-decision \
   --dataset datasets/tenhou-mortal.jsonl \
@@ -159,114 +256,113 @@ pnpm bench -- \
   --out results/decisions-3way
 ```
 
-計測する主な指標は、成功率、合法手率、参照方策との一致率、平均・p50・p95
-レイテンシ、確信度、ECE、Brier score、入力／出力token数です。
+### 統計指標・入力サイズ上限・リトライ方針
 
-## MJAIデータセットの取り込み
+実行ごとに `report.json`、`report.md`、`records.jsonl`、`checkpoint.meta.json` を出力します。
 
-Tenhou XMLや雀魂protobufからMJAI JSONLへ変換する工程は外部工程です。この
-リポジトリは変換後のMJAI JSONL（`.jsonl` / `.mjson`、gzip対応）を入力に
-します。ディレクトリを指定した場合は辞書順で再帰処理します。
+- **Wilson 95% 信頼区間**（`exactMatchRateCi95`）：参照ラベル付き一致率の信頼区間。
+- **ペア正確 McNemar 検定**（`pairwiseComparisons`）：参照ラベル付きサンプルで2体以上を比較した際の有意差検定。
+- **タグ別集計**（`tagBreakdown`）：サンプルに `tags` が含まれる場合の局面別成績。
+- **16 KiB 入力上限**：正規化 UTF-8 JSON が 16 KiB を超える入力はプロバイダ呼び出し前に拒否します。
+- **上限付きリトライ**：一時的な HTTP 429/503 は最大3回・総リトライ予算30秒まで再試行します（`Retry-After` 優先、未指定時はジッター付き指数バックオフ）。quota・billing・spend limit・認証エラーなどの恒久エラーは再試行しません。
 
-```bash
-# 固定シード自己対局から再現可能な標準データセットを生成する（局面タグ自動付与、任意で --mortal-config 指定可）
-pnpm dataset:generate -- --seed 42 --games 20 --rule tenhou --out datasets/standard-seed42.jsonl
-pnpm dataset:validate -- --dataset datasets/standard-seed42.jsonl
+## データセット生成・取り込み・検証・分割
 
-pnpm dataset:import -- \
-  --input path/to/replays \
-  --platform tenhou \
-  --out datasets/tenhou.jsonl
+### データセット形式
 
-# start_game.idがない場合はgame-idを指定する
-pnpm dataset:import -- \
-  --input one-game.jsonl \
-  --platform majsoul \
-  --game-id local-game-001 \
-  --out datasets/majsoul.jsonl
-
-pnpm dataset:validate -- --dataset datasets/tenhou.jsonl
-pnpm dataset:stats -- --dataset datasets/tenhou.jsonl \
-  --out results/tenhou-stats.json
-```
-
-生成サンプルにはMPSZ符号化された局面、判断時点までに観測可能なMJAI
-イベント、`observedAction`、秘匿情報を含まないprovenanceが入ります。生の
-ゲームIDは保存せず、`sha256(platform + gameId)`のみを保存します。
-
-validatorはRiichiEnvで同じMJAI prefixを再生し、ルールを反映した合法打牌集合
-と保存された`legalActions`を完全一致で検証します。喰い替え制約、赤牌、副露、
-立直、Tenhou／雀魂ルール差分もこの再生経路で検証します。
-
-## Mortal参照方策
-
-Mortalは設定ファイルからargv配列として起動します。シェルは介さず、
-`{seat}`は座席番号に置換されます。モデル本体は同梱せず、実行時にSHA-256を
-記録します。
+1行につき1つの JSON オブジェクト（`DecisionSample`）を記述します。
 
 ```json
 {
-  "command": ["/path/to/mortal", "--seat", "{seat}"],
-  "version": "mortal-v4",
-  "modelPath": "/models/mortal.pth",
-  "config": {"temperature": 0}
+  "id": "example-001",
+  "state": {
+    "round": "E1",
+    "seat": "S",
+    "scores": [25000, 25000, 25000, 25000],
+    "hand": ["1m", "2m", "3m", "4p", "5p", "6p", "2s", "3s", "4s", "7s", "8s", "9s", "5z"],
+    "drawnTile": "9m",
+    "doraIndicators": ["4p"],
+    "discards": {"E": [], "S": [], "W": [], "N": []}
+  },
+  "legalActions": ["1m", "2m", "3m", "4p", "5p", "6p", "2s", "3s", "4s", "7s", "8s", "9s", "5z"],
+  "referenceAction": "5z",
+  "source": "your-source"
 }
 ```
 
+牌譜取り込み・自動生成サンプルには `state.tileEncoding: "mpsz"`、観測可能な `state.mjaiEvents`、`observedAction`、局面 `tags`（生成時）、プライバシー安全な provenance も含まれます。生のゲームIDは保存せず、`sha256(platform + gameId)` のみを保存します。
+
+### 生成・取り込み・検証・統計・分割・Mortal参照付与
+
+Tenhou XML や雀魂 protobuf から MJAI JSONL への変換は外部前処理です。`dataset:import` は変換後の MJAI JSONL（`.jsonl` / `.mjson`、平文および `.gz` 対応）を入力とし、ディレクトリ指定時は辞書順で再帰処理します。
+
 ```bash
-pnpm reference:mortal -- \
-  --dataset datasets/tenhou.jsonl \
-  --out datasets/tenhou-mortal.jsonl \
-  --config mortal.json
+# 1. 固定シードの RiichiEnv 自己対局から再現可能な標準データセットを生成
+#    局面タグ（stage:early|mid|late, state:riichi-present|no-riichi,
+#    state:open-hand|closed-hand, seat:dealer|non-dealer）を自動付与。任意で --mortal-config 指定可
+pnpm dataset:generate -- --seed 42 --games 20 --rule tenhou --mode 4p-red-east --out datasets/standard-seed42.jsonl
+
+# 2. または既存の MJAI 牌譜を取り込む（start_game.id が無い場合は --game-id を指定）
+pnpm dataset:import -- --input path/to/replays --platform tenhou --out datasets/tenhou.jsonl
+pnpm dataset:import -- --input one-game.jsonl --platform majsoul --game-id local-game-001 --out datasets/majsoul.jsonl
+
+# 3. RiichiEnv 再生で legalActions を完全一致検証（喰い替え・赤牌・副露・立直・Tenhou/雀魂ルール差）
+pnpm dataset:validate -- --dataset datasets/standard-seed42.jsonl
+
+# 4. データセット統計を出力
+pnpm dataset:stats -- --dataset datasets/standard-seed42.jsonl --out results/standard-stats.json
+
+# 5. 任意で Mortal 参照方策を付与
+pnpm reference:mortal -- --dataset datasets/standard-seed42.jsonl --out datasets/standard-mortal.jsonl --config mortal.json
+
+# 6. gameIdHash 単位でリークなく calibration / evaluation に分割
+pnpm dataset:split -- \
+  --dataset datasets/standard-mortal.jsonl \
+  --calibration-out datasets/calibration.jsonl \
+  --evaluation-out datasets/evaluation.jsonl \
+  --ratio 0.7 \
+  --seed 42 \
+  --manifest datasets/split.json
 ```
 
-ゲーム・座席ごとにプロセスを再利用し、連続サンプルではMJAIイベントの差分
-だけを送ります。イベント順が戻った場合はプロセスを再起動してprefixを再生
-します。異常終了、タイムアウト、壊れた応答、非合法手は明示的なエラーです。
+`fixtures/mjai/seed-42.mjai.jsonl` はテスト・CI用の小規模な固定シードフィクスチャです。牌譜由来データには元プラットフォームの利用規約が適用される場合があるため、再配布前に規約を確認してください。
 
-## 完全対局とpaired tournament
+## 4人完全対局・ライブ監視・リプレイ・動画出力
 
-長寿命Python bridgeの`startGame`、`step`、`finish`を通じてRiichiEnvを操作
-します。v1は4人麻雀のみで、完全対局の合法手には捨て牌だけでなく、チー、
-ポン、カン、立直、ロン、ツモ、パスなどのMJAI操作が含まれます。
+### 4人完全対局
+
+長寿命 Python ブリッジの `startGame`・`step`・`finish` を通じて4人制の `RiichiEnv 0.4.10` を実行します。Decision API（`jev`、`gemini-decision`、`openai-decision`）、汎用LLM（`gpt` や `--models`）、Hybrid（`hybrid`、`hybrid@0.30`、`hybrid:openai-decision@0.75`）、`mortal`、`random` を自由に混在させられます。完全対局プロンプトには各合法手 `{id, type, mjai}` が渡されるため、捨て牌だけでなく鳴き・立直・和了・パス・ツモも選択できます。
 
 ```bash
+# 半荘数を指定して対局
 pnpm tournament -- \
-  --seats jev,gpt,mortal,random \
+  --seats jev,gemini-decision,openai-decision,gpt \
   --games 10 \
   --mode 4p-red-half \
   --rule tenhou \
   --seed 42 \
   --seat-policy rotate \
-  --mortal-config mortal.json \
+  --pricing pricing.example.yaml \
   --out results/tournament
-```
 
-同じbase seedで全ての一意な循環席替えを実行する場合は、`--games`の代わりに
-`--paired-runs`を使います。重複する席配置は除外されます。
-
-```bash
+# ペア対局：同じ base seed で一意な循環席替えをすべて実行（--games と排他）
 pnpm tournament -- \
-  --seats jev,gpt,mortal,random \
+  --seats jev,gpt,hybrid@0.30,hybrid@0.40 \
   --paired-runs 25 \
   --mode 4p-red-half \
   --rule tenhou \
   --seed 42 \
   --seat-policy rotate \
-  --mortal-config mortal.json \
   --out results/paired
 ```
 
-出力は`tournament.json`、`tournament.md`、`games.jsonl`、`decisions.jsonl`、
-`games/<gameId>.mjai.jsonl`、`replay/`です。seed schedule、席順、依存バージョン、モデル
-情報、canonical設定SHA-256、エージェント別成績、Wilson区間、score/rankの
-Student-t区間、ペア差分を保存します。
+**LLM入力とMortal履歴の分離**：完全対局の LLM / Decision API エージェントには現在の公開局面だけの有界な `state`（`state.mjaiEvents` を含まず 16 KiB 上限）を渡し、Mortal には座席ごとの累積 `events` と差分 `newEvents` を渡します。
+
+`<out>` への出力：`tournament.json`（seedスケジュール・pair/rotation ID・依存バージョン・モデル情報・設定SHA-256・座席別成績・Wilson区間・ペアブロックのStudent-t点差/順位区間・ペア差分）、`tournament.md`、`games.jsonl`、`decisions.jsonl`、`games/<gameId>.mjai.jsonl`、`replay/`。エージェント失敗時は合法な `none`/パス、無ければ正規化JSON順で最小の合法手を適用し、要求手と適用手を別フィールドで記録します。
 
 ### ライブ対局ダッシュボード
 
-`tournament:watch`は、既存の対局実行へ読み取り専用の監視経路を追加します。
-agent入力、適用操作、通常の対局成果物は変更しません。既定のlisten先は
-loopbackで、`--port 0`はテスト用の一時ポートです。
+`tournament:watch` は同じ対局ランナーへ読み取り専用の監視サーバー（Node標準 `http` + 有限件数SSEリプレイバッファ）を追加します。エージェント入力・対局行動・通常成果物は一切変えません。
 
 ```bash
 pnpm tournament:watch -- \
@@ -279,66 +375,24 @@ pnpm tournament:watch -- \
   --out results/live
 ```
 
-表示されたURLをブラウザで開きます。Spectator用ストリームでは
-`start_kyoku.tehais`と`tsumo.pai`を除去します。`?mode=debug`では現在のLLM
-state、合法手、fallback、provider metadataなどの診断情報をローカル専用で
-表示します。debugモードを信頼できないネットワークへ公開しないでください。
-CIやsmoke testでは`--exit-on-complete true`を指定できます。サーバーはNode標準
-の`http`だけを使い、SSE再接続用にイベントを有限件数保持します。
+- **Spectator と Debug**：Spectator ストリームは非公開の `start_kyoku.tehais` と `tsumo.pai` を除去し、手牌枚数と牌背のみ表示します。`?mode=debug` はローカル専用の診断情報（復元手牌・合法手・フォールバック履歴・プロバイダ情報）を表示するため、信頼できないネットワークへ公開しないでください。CIやスモークテストでは `--port 0` と `--exit-on-complete true` を指定します。
+- **安全な一時停止とステップ実行**：Pause は実行中の並列判断バッチ完了まで待ってから停止し、Step は `game-start`・`decision-batch`・`environment-step`・`game-end` のいずれか1フェーズだけ進めます。
+- **言語切替**：Live・Replay のヘッダに English／日本語セレクタを備えます。解決順は `?locale=en|ja` → `localStorage["jev-mahjong.locale"]` → ブラウザ言語一覧 → 英語です。
+- **卓上レイアウトと牌素材**：画面下・右・上・左の4席固定（1:1アスペクト比）で局ごとに東南西北と親表示だけを更新し、河は6枚折り返し、副露は各家右端の別領域へ分離、加槓牌は元の横向きポン牌へ重ねます。Chromium導入環境で `pnpm test:layout` を実行するとモバイル／タブレット／デスクトップ幅の座標を検証できます。牌SVGは [FluffyStuff/riichi-mahjong-tiles](https://github.com/FluffyStuff/riichi-mahjong-tiles)（CC0／パブリックドメイン）をローカル同梱しています（[`src/live/dashboard/assets/tiles/NOTICE.md`](src/live/dashboard/assets/tiles/NOTICE.md)、マッピング [`src/live/dashboard/tiles.ts`](src/live/dashboard/tiles.ts)）。
 
-watchの`--port 0`は空いているポートを自動割り当てします。通常のwatchは対局
-終了後も最終snapshotを提供し、CIでは`--exit-on-complete true`で終了させます。
+### オフラインリプレイ
 
-watch実行中は、局面の安全な境界でPause、Resume、1フェーズだけ進める
-Stepを操作できます。Pauseは実行中のprovider判断を中断せず、同時に要求された
-座席の判断batchが完了してから停止します。Stepはgame-start、
-decision-batch、environment-step、game-endのいずれか1つだけ進めます。
-
-LiveとReplayのheaderにはEnglish／日本語の言語selectorがあります。localeの
-解決順は、URLの`?locale=en|ja`、`localStorage["jev-mahjong.locale"]`、
-ブラウザの言語一覧、英語の順です。localStorageへ保存するのはlocaleだけで、
-tournamentのsnapshot、Replay cursor、event、agent/model/actionのraw IDは
-変更しません。たとえば`http://127.0.0.1:3000/?locale=ja`で、そのページを
-日本語に固定できます。
-
-Spectatorの主画面は、四席を固定した卓上表示です。player indexは画面下・右・上・左に
-固定され、局ごとに東南西北と親の表示だけが更新されます。手牌・副露・河は同じ卓上視点
-で回転し、河は6枚ごとに折り返します。最新打牌と立直宣言を強調表示します。Spectator
-では非公開手牌を枚数と牌背だけで表示し、Debugでのみ復元した手牌とprovider診断を表示
-できます。Live、Replay、動画書き出しは同じrendererを使います。
-
-卓は画面幅や牌数にかかわらず1:1を維持します。副露は手牌から分離し、各家から見た
-卓の右端へ配置します（下席＝右下、右席＝右上、上席＝左上、左席＝左下）。加槓牌は
-元のポンの横向き牌に重ねます。Chromiumをインストールした環境で`pnpm test:layout`を
-実行すると、モバイル・タブレット・デスクトップ幅で実際のブラウザ座標を検証できます。
-
-牌画像は[FluffyStuff/riichi-mahjong-tiles](https://github.com/FluffyStuff/riichi-mahjong-tiles)
-からローカルvendorしています。public domain／CC0の出典は
-`src/live/dashboard/assets/tiles/NOTICE.md`に記録し、MJAIの牌IDと赤牌を含むasset対応は
-`src/live/dashboard/tiles.ts`へ集約しています。
-
-### オフラインReplay
-
-通常のtournamentとtournament:watchは、providerを再実行せずに復元できる内部
-イベント、privacy-safe checkpoint、byte offset indexをreplay/へ保存します。
+通常の `tournament` と `tournament:watch` は、`replay/` 配下にプライバシー安全なチェックポイント・内部イベント・バイトオフセット索引を保存します。リプレイ再生ではエージェントもプロバイダも生成しません。
 
 ```bash
 pnpm replay:serve -- --input results/live --port 3000
 ```
 
-Replay画面では再生／停止、判断単位の前後移動、前後の局、局頭／局末、速度変更、
-Spectator／Debug切替を行えます。URLは`decision=<index>`を主な選択方法とし、
-既存の`cursor=<sequence>`も互換・Debug用に残しています。raw eventの位置はDebug
-だけに表示します。Spectatorはliveと同じ公開projectorを通り、卓と公開判断メタデータ
-だけを表示するため、手牌やprovider診断は表示されません。Debugでは選択した判断の
-Analysis inspectorを卓の横に表示します。
+再生／停止、判断単位の前後移動、前後の局、局頭／局末、再生速度変更、Spectator／Debug 切替に対応します。URLは `decision=<index>` が主選択（互換・Debug用に `cursor=<sequence>` も維持）で、Debug では卓の横に選択判断の Analysis inspector を表示します。リプレイ操作と牌レイアウトの設計対応表は [`docs/issue-12-referent-table.md`](docs/issue-12-referent-table.md) にあります。
 
 ### 動画書き出し
 
-動画書き出しは任意機能で、Playwright、Chromium、ffmpeg、ffprobeが必要です。
-依存関係をインストールした後、`pnpm exec playwright install chromium`で
-ブラウザを一度インストールしてください。保存済みReplayだけを入力にし、
-encoderはshellを介さず起動します。
+任意機能です。Playwright、Chromium（`pnpm exec playwright install chromium`）、`PATH` 上の `ffmpeg`・`ffprobe` が必要です。保存済み `replay/` のみを入力とし、エンコーダはシェルを介さず起動します。
 
 ```bash
 pnpm video:export -- \
@@ -351,149 +405,149 @@ pnpm video:export -- \
   --out results/live/replay.mp4
 ```
 
-既定はSpectatorです。Debug動画は--debug trueを明示した場合だけ作成でき、
-入力artifact、cursor範囲、seed、viewport、codec、tool version、動画SHA-256を
-localeをsidecar JSONへ保存します。動画書き出しはbrowserのlocalStorageや
-`navigator.language`を使わず、全frameへ明示したlocaleを渡します。`--locale`を
-省略した場合は英語です。
+既定は Spectator で、Debug 動画は `--debug true` を明示したときだけ出力できます。入力元・cursor範囲・seed・viewport・codec・ツールバージョン・locale・動画SHA-256 を含むサイドカーJSON（`<out>.json`）を必ず併せて書き出します。`--locale` はブラウザへ明示的に渡され（省略時は `en`）、`localStorage` や `navigator.language` は参照しません。
 
-### LLM入力とMortal履歴
+## 統合ローカル Web UI
 
-完全対局のObservationでは、LLM入力とMortal履歴を分離しています。`state`は
-現在の公開局面だけを含む有界な状態で、Jev、GPT、Hybridへ渡されます。
-`state.mjaiEvents`はLLMへ渡しません。一方、Mortalには座席ごとの累積`events`
-と、前回から追加された`newEvents`のsuffixを渡します。長い牌譜履歴でLLM入力が
-膨張することを防ぎながら、外部Mortalに必要な完全prefixを保持します。
-
-provider呼び出し前にcanonicalなUTF-8 JSONサイズを計算し、16 KiBを超える入力は
-呼び出し前に拒否します。各判断ログには`decisionInputBytes`、`stateBytes`、
-`recentEventCount`（初期契約ではrecent eventを使わないため現在は0）を保存します。
-対局集計には平均・最大入力bytes、Hybridのエスカレーション数・率、provider別
-token数、retry数も含まれます。
-
-GPTは判断用と完全対局用で共通のResponses API request経路を使います。一時的な
-429/503は最大3回、retry総予算30秒まで再試行し、`Retry-After`を優先します。
-指定がない場合は上限付き指数backoffとjitterを使います。quota、billing、spend
-limitなどの恒久的エラーは再試行しません。試行回数、status、request ID、backoff
-合計は判断metadataに保存します。汎用providerの出力token上限は既定で128ですが、
-model registryの`maxOutputTokens`でmodelごとに変更できます。
-
-## 確信度Hybrid（Jev / Gemini Decisions / OpenAI Decisions）
-
-Hybridはまず一次モデル（既定は`jev`、`--hybrid-primary gemini-decision|openai-decision` または `hybrid:<primary>@<threshold>` で切替可能）に判断を依頼します。合法な一次手の確信度が閾値以上なら一次モデルを採用し、確信度の欠落・範囲外・閾値未満・非合法手ではフォールバックモデル（既定はGPT）へ一度だけエスカレーションします。エスカレーション先が失敗した場合は合法な一次手へ明示的にfallbackします。
+実験管理用のローカルコントロールプレーンを `http://127.0.0.1:3001` で起動します。
 
 ```bash
-pnpm bench -- \
-  --agents jev,gemini-decision,openai-decision,gpt,hybrid:openai-decision@0.75 \
-  --hybrid-primary openai-decision \
-  --hybrid-threshold 0.75 \
-  --pricing pricing.example.yaml \
-  --dataset datasets/tenhou-mortal.jsonl \
-  --out results/hybrid-decisions
+pnpm web -- --port 3001
 ```
+
+OS別の起動スクリプトは `.env` があれば自動読み込みします（接続先とポートは `WEB_HOST`・`WEB_PORT` で上書き可能）。
+
+- **macOS**：`scripts/start-web-macos.command` をダブルクリック
+- **Linux**：`./scripts/start-web-linux.sh` を実行
+- **Windows**：`scripts\start-web-windows.bat` をダブルクリック
+
+Web UI は別実装を持たず既存の CLI 経路（対局・判断ベンチマーク・Hybridスイープ）を起動します。各Runのメタデータは `results/runs/<run-id>/run.json`（`--runs-dir <path>` で変更可）へ原子的に保存し、サブプロセスの標準出力／標準エラーログと安定した設定ハッシュを併せて保持します。再起動時に中断されていた `queued` / `running` のRunは failed と明示しつつログと成果物を残します。リサーチ画面では検索可能なRun履歴、互換Runの比較、最新KPIスナップショット、編集可能な実験テンプレート、Live／Replay導線、公開済みベンチマーク一覧を利用できます。
+
+> 既定のバインド先は `127.0.0.1` で認証機能はありません。信頼できないネットワークへ公開しないでください。
+
+主な HTTP / SSE エンドポイント：
+
+- `GET/POST /api/runs`、`GET /api/runs/:runId`
+- Run単位の読み取り：`report`、`artifacts`、`artifact?path=...`、`games`
+- Run操作（`POST`）：`cancel`、`replay`、`publish`
+- リサーチ画面：`GET /api/research/dashboard`、比較API、`GET /api/templates`、`GET /api/benchmarks`、`GET /api/datasets`
+- ライブ監視：`snapshot`、`events`、`control`、`control/pause`、`control/resume`、`control/step`
+- 安全なカタログ：`GET /api/models`（プロバイダ／モデルID・アダプタ・資格情報の設定有無のみ返し、秘密値は返しません）
+
+## 結果の公開と管理
+
+ローカル実行の生成物は `results/`（Git除外、[`results/README.md`](results/README.md)）に置かれます。完了したRunを Git 管理の集計記録 `benchmarks/<category>/<YYYY-MM-DD>-<slug>-<config-hash-6>/` へ昇格するには、Web UI の Run 詳細画面または次のコマンドを使います。
 
 ```bash
-pnpm hybrid:sweep -- \
-  --dataset datasets/tenhou-mortal.jsonl \
-  --out results/hybrid-sweep
-
-# provider-calls.jsonlを再利用してproviderを再呼び出しせず再評価する
-pnpm hybrid:sweep -- \
-  --dataset datasets/tenhou-mortal.jsonl \
-  --cache-in results/hybrid-sweep/provider-calls.jsonl \
-  --thresholds 0.10,0.60,0.70 \
-  --out results/hybrid-sweep-re-eval
+pnpm benchmark:publish -- --run-id <run-id> --category providers --slug jev-vs-gpt
 ```
 
-スイープでは各サンプルについてJevとGPTをそれぞれ一度だけ実行し、同じ応答
-から全閾値を算出します。GPT-only baselineは全サンプル集合で作成し、閾値別の
-Hybrid usageはその閾値でGPTが呼び出された判断だけを集計します。thresholdの
-既定候補は`0.20,0.25,0.30,0.35,0.40,0.50`で、`provider-calls.jsonl`、
-confidence分布、provider別token、fallback/error理由、Pareto frontierを保存します。
+命名規則・保持方針・秘密情報検査・生データ保管ルールは [`benchmarks/README.md`](benchmarks/README.md) を参照してください。
 
-完全対局では`hybrid@0.30`と`hybrid@0.40`を同じpaired gameの別席として比較できます。
-従来の`hybrid`と`--hybrid-threshold`も後方互換で、既定値は`0.75`です。
+## CLI オプション・スクリプト一覧
 
-calibration/evaluationは牌譜由来sampleが分離されないよう、`gameIdHash`単位で分割します。
+### pnpm スクリプト（`package.json`）
+
+| スクリプト | コマンド | 用途 |
+| --- | --- | --- |
+| `pnpm bench` | `tsx src/cli.ts` | 判断ベンチマークを実行 |
+| `pnpm bench:sample` | `tsx src/cli.ts --agents random --dataset datasets/sample.jsonl --out results/sample` | オフラインのサンプルベンチマーク動作確認 |
+| `pnpm dataset:generate` | `tsx src/cli.ts dataset:generate` | 固定シードの RiichiEnv 自己対局から標準データセットを生成 |
+| `pnpm dataset:import` | `tsx src/cli.ts dataset:import` | MJAI JSONL / gzip 牌譜を `DecisionSample` JSONL へ変換 |
+| `pnpm dataset:validate` | `tsx src/cli.ts dataset:validate` | データセット形式と RiichiEnv 合法打牌を検証 |
+| `pnpm dataset:stats` | `tsx src/cli.ts dataset:stats` | データセット統計JSONを算出 |
+| `pnpm dataset:split` | `tsx src/cli.ts dataset:split` | `gameIdHash` 単位でデータセットを分割しマニフェスト出力 |
+| `pnpm reference:mortal` | `tsx src/cli.ts reference:mortal` | データセットへ Mortal の `referenceAction` を付与 |
+| `pnpm hybrid:sweep` | `tsx src/cli.ts hybrid:sweep` | Hybrid の確信度閾値をスイープ（`--cache-in` 対応） |
+| `pnpm tournament` | `tsx src/cli.ts tournament` | 4人完全対局またはペア対局を実行 |
+| `pnpm tournament:watch` | `tsx src/cli.ts tournament:watch` | ライブ観戦／診断ダッシュボード付きで対局を実行 |
+| `pnpm replay:serve` | `tsx src/cli.ts replay:serve` | 保存済み対局のオフラインリプレイ画面を起動 |
+| `pnpm video:export` | `tsx src/cli.ts video:export` | リプレイ対局を MP4 / WebM とサイドカーJSONへ書き出し |
+| `pnpm web` | `tsx src/cli.ts web` | 統合ローカル Web UI を起動 |
+| `pnpm benchmark:publish` | `tsx src/publish-cli.ts` | 完了Runを Git 管理の `benchmarks/` へ公開 |
+| `pnpm typecheck` | `tsc --noEmit` | TypeScript 型チェックを実行 |
+| `pnpm test` | `vitest run` | TypeScript テストスイートを実行 |
+| `pnpm check` | `pnpm typecheck && pnpm test` | 型チェックと Vitest を連続実行 |
+| `pnpm test:python` | `uv run --project . python -m unittest discover -s python/tests -v` | Python の importer / validator / generator テストを実行 |
+| `pnpm test:layout` | `tsx tests/browser/table-layout.ts` | Chromium 上で4席卓レイアウト座標を検証 |
+
+### CLI オプション（`src/cli.ts`・`src/publish-cli.ts`）
+
+#### 判断ベンチマーク（`pnpm bench -- ...`）
+
+| オプション | 既定値 | 説明 |
+| --- | --- | --- |
+| `--agents <list>` | `random` | カンマ区切りエージェント一覧（`jev`, `gemini-decision`, `openai-decision`, `gpt`, `hybrid`, `hybrid@<t>`, `hybrid:<primary>@<t>`, `mortal`, `random`, または登録モデルID） |
+| `--dataset <path>` | `datasets/sample.jsonl` | 入力 `DecisionSample` JSONL データセット |
+| `--out <dir>` | `results/latest` | 出力ディレクトリ（`report.json`, `report.md`, `records.jsonl`, `checkpoint.meta.json`） |
+| `--concurrency <n>` | `1` | エージェントあたりの並列判断数（`mortal` を含む場合は `1` に固定） |
+| `--seed <n>` | `42` | `random` 用の決定論的シード |
+| `--hybrid-threshold <n>` | `0.75` | `hybrid` の既定確信度閾値（`0`..`1`） |
+| `--hybrid-primary <id>` | `jev` | `hybrid` の既定一次 Decision API（`jev`, `gemini-decision`, `openai-decision`） |
+| `--hybrid-fallback <id>` | `gpt` | `hybrid` のエスカレーション先モデルID |
+| `--models <path>` | なし | 汎用LLM用 YAML モデルレジストリ |
+| `--pricing <path>` | なし | 固定の価格スナップショット YAML |
+| `--mortal-config <path>` | なし | `mortal` 用 JSON 設定ファイル |
+| `--resume` | `false` | `<out>/records.jsonl` から再開（成功済みスキップ・失敗行リトライ） |
+| `--max-cost-usd <n>` | なし | 推定USDコストが `<n>` に達したら新規リクエストを停止（`--pricing` 必須） |
+| `--rpm <n>` | なし | エージェント共通の毎分リクエスト上限 |
+| `--agent-rpm <spec>` | なし | エージェント別RPM上書き（例：`gemini-decision=1200,openai-decision=500,jev=60`） |
+
+#### データセット・参照方策・Hybridスイープ
+
+| コマンド | オプション |
+| --- | --- |
+| `dataset:generate` | `--out <path>`（必須）, `--seed <n>`（`42`）, `--games <n>`（`20`）, `--rule <tenhou\|majsoul>`（`tenhou`）, `--mode <4p-red-single\|4p-red-east\|4p-red-half>`（`4p-red-east`）, `--min-legal-actions <n>`（`2`）, `--max-samples <n>`, `--mortal-config <path>` |
+| `dataset:import` | `--input <path>`（必須）, `--platform <tenhou\|majsoul>`（必須）, `--out <path>`（必須）, `--game-id <id>` |
+| `dataset:validate` | `--dataset <path>`（必須） |
+| `dataset:stats` | `--dataset <path>`（必須）, `--out <path>` |
+| `dataset:split` | `--dataset <path>`, `--calibration-out <path>`, `--evaluation-out <path>`, `--manifest <path>`（いずれも必須）, `--ratio <n>`（`0.7`）, `--seed <n>`（`42`） |
+| `reference:mortal` | `--dataset <path>`, `--out <path>`, `--config <path>`（いずれも必須） |
+| `hybrid:sweep` | `--dataset <path>`, `--out <dir>`（必須）, `--thresholds <list>`（`0.20,0.25,0.30,0.35,0.40,0.50`）, `--hybrid-primary <id>`（`jev`）, `--cache-in <path>`, `--gpt-input-cost-per-1k <n>`, `--gpt-output-cost-per-1k <n>` |
+
+#### 対局・ライブ監視・リプレイ・動画・Web UI・公開
+
+| コマンド | オプション |
+| --- | --- |
+| `tournament` | `--seats <list>`（必須）, `--out <dir>`（必須）, `--games <n>`（`1`）または `--paired-runs <n>`（排他）, `--mode <mode>`（`4p-red-half`）, `--rule <tenhou\|majsoul>`（`tenhou`）, `--seed <n>`（`42`）, `--seat-policy <rotate\|fixed>`（`rotate`）, `--timeout-ms <n>`（`60000`）, `--models <path>`, `--pricing <path>`, `--hybrid-primary <id>`, `--hybrid-fallback <id>`, `--hybrid-threshold <n>`, `--mortal-config <path>` |
+| `tournament:watch` | `tournament` の全オプションに加え `--host <host>`（`127.0.0.1`）, `--port <n>`（`3000`、`0` は自動割当）, `--exit-on-complete <true\|false>`（`false`） |
+| `replay:serve` | `--input <dir>`（必須）, `--host <host>`（`127.0.0.1`）, `--port <n>`（`3000`、`0` は自動割当） |
+| `video:export` | `--input <dir>`, `--game-id <id>`, `--out <path>`（必須）, `--from <n>`, `--to <n>`, `--format <mp4\|webm>`（`mp4`）, `--fps <n>`（`30`）, `--speed <n>`（`1`）, `--locale <en\|ja>`（`en`）, `--debug <true\|false>`（`false`） |
+| `web` | `--host <host>`（`127.0.0.1`）, `--port <n>`（`3001`）, `--runs-dir <path>`（`results/runs`） |
+| `benchmark:publish` | `--run-id <id>`（必須）, `--category <name>`, `--slug <name>`, `--runs-dir <path>`（`results/runs`）, `--project-root <path>` |
+
+## テスト・CI・対象範囲
+
+ローカルでのオフライン検証コマンド：
 
 ```bash
-pnpm dataset:split -- \
-  --dataset datasets/mortal-reference.jsonl \
-  --calibration-out datasets/calibration.jsonl \
-  --evaluation-out datasets/evaluation.jsonl \
-  --ratio 0.7 --seed 42 --manifest datasets/split.json
+pnpm check          # TypeScript 型チェック + Vitest 単体・統合テスト
+pnpm test:python    # Python importer / validator / generator テストスイート
+pnpm bench:sample   # オフラインのサンプル判断ベンチマーク
+pnpm test:layout    # 任意：Playwright Chromium によるレスポンシブ卓座標検証
 ```
 
-manifestには入力・出力datasetのSHA-256、sample/game数、seed、ratio、両split間の
-`gameIdHash`重複なしが記録されます。
+GitHub Actions（`.github/workflows/ci.yml`）では `main` への push および Pull Request ごとに2つのジョブを実行します。
 
-held-out評価では、まずcalibration setで全thresholdをsweepし、evaluation setを
-見る前にPareto frontierから少なくとも2候補を選びます。その後は選択済み候補
-だけをevaluation setで評価し、結果を見てthresholdを再調整しません。
-実測の順序、dataset SHA-256、事前選択した2候補、held-out指標、paired完全対局の
-結果は [校正記録](docs/hybrid-calibration.md) に固定しています。今回は同梱toy
-fixtureのため、production defaultは変更していません。
+- **`check`**：`pnpm check`、`pnpm test:python`、`pnpm bench:sample`、`dataset:generate` + `dataset:validate`、Tenhou / 雀魂フィクスチャの取り込み検証、fake-Mortal 参照検証、ペア `tournament` + `tournament:watch` スモークテスト、対局ログの再取り込み検証。
+- **`video-smoke`**：FFmpeg と Playwright Chromium を導入し、`pnpm test:layout`、1ゲーム対局、英語（`en`）と日本語（`ja`）両方の `video:export` MP4 およびサイドカーJSONメタデータを検証。
 
-## 公平性と対象範囲
+### v1の対象外
 
-- すべてのエージェントに同じ局面と合法手集合を入力する
-- モデルID、推論設定、seed、ルール、席順を記録する
-- 速度比較では原則concurrency 1を使う
-- 平均だけでなくp50/p95と不確実性を報告する
-- `referenceAction`は絶対的な正解ではなく比較用の方策である
+- Tenhou XML や雀魂 protobuf の取得・直接変換
+- 三人麻雀、分散実行、モデル学習、オンライン対局
+- Mortal の重みファイル・AGPLコード・資格情報の同梱および自動ダウンロード
 
-v1の対象外は、Tenhou XML／雀魂protobufの取得・直接変換、三麻、分散実行、
-学習、オンライン対局、Mortalの重み・AGPLコード・資格情報の同梱です。
+### 関連ドキュメント・リファレンス
 
-## アーキテクチャ
-
-```text
-MJAI JSONL -> uv importer -> DecisionSample JSONL
-                         |
-                         +-> Jev / GPT / Mortal / Hybrid benchmark
-                         +-> RiichiEnv bridge -> four-player tournament
-                         +-> JSON / Markdown / MJAI reports
-```
-
-対局watchの読み取り専用経路:
-
-```text
-RiichiEnvBridge -> TournamentObserver -> 公開projector -> Snapshot/SSE -> ブラウザ
-                                      \-> debug projector -> ローカル診断画面
-```
-
-## pluggable providerとmodel registry
-
-汎用LLMのseatは、同じ16KiB制限付き`GameDecisionInput`を受け取り、合法なaction IDを
-1つだけ返します。`models.example.yaml`をコピーして`models.yaml`を作り、記載された
-環境変数だけを設定すれば、modelごとのGameAgentを追加せずに対局できます。
-
-```bash
-pnpm tournament -- \
-  --seats jev,openai-luna,claude-sonnet,deepseek \
-  --models models.yaml --games 10 --out results/llm-arena
-
-pnpm bench -- \
-  --agents openai-luna,claude-sonnet --models models.yaml \
-  --pricing pricing.yaml --dataset datasets/evaluation.jsonl \
-  --out results/providers
-```
-
-OpenAI Responses、Anthropic Messages、OpenAI互換Chat Completions
-（`requestMode: json|tool`）に対応します。成果物にはregistry hash、prompt/schema version、
-canonical input bytes、request ID、retry回数、共通usageを保存します。API keyやcustom
-headerの実値は保存せず、headerも環境変数参照だけを許可します。既存の`gpt`、`jev`、
-`mortal`、`random`、`hybrid`は互換維持されます。Hybridのfallbackは
-`--hybrid-fallback <model-id>`で差し替えられます。
-
-`maxOutputTokens`は全ての汎用providerで利用できます。`reasoningEffort`は現在、
-OpenAI定義だけに対応します。
-
-CLIでは`--models <path>`でモデルregistry、`--pricing <path>`で固定した価格snapshotを
-指定できます。価格が不足しているモデルのcostは推測せず`undefined`として出力します。
+- [Hybrid 校正記録](docs/hybrid-calibration.md)
+- [Issue 12 リプレイ＆牌レイアウト指示対象表](docs/issue-12-referent-table.md)
+- [公開ベンチマーク管理方針](benchmarks/README.md)
+- [ローカル結果ディレクトリ方針](results/README.md)
+- [TypeSafe AI JavaScript SDK](https://github.com/typesafe-ai/typesafe-sdk-js)
+- [OpenAI Responses API](https://developers.openai.com/api/docs/guides/migrate-to-responses)
+- [RiichiEnv](https://github.com/smly/RiichiEnv)
 
 ## ライセンス
 
 MIT
-
-元の英語ドキュメントと実装の詳細は[README.md](README.md)を参照してください。

@@ -22,10 +22,19 @@ models:
     model: claude-sonnet-4-20250514
     apiKeyEnv: ANTHROPIC_API_KEY
 
+  # DeepSeek V4.1 Flash (kept under the "deepseek" ID for template/CLI compatibility).
   deepseek:
     provider: openai-compatible
     baseUrl: https://api.deepseek.com/v1
-    model: deepseek-chat
+    model: deepseek-flash
+    apiKeyEnv: DEEPSEEK_API_KEY
+    requestMode: json
+
+  # DeepSeek V4 Pro alias.
+  deepseek-pro:
+    provider: openai-compatible
+    baseUrl: https://api.deepseek.com/v1
+    model: deepseek-v4-pro
     apiKeyEnv: DEEPSEEK_API_KEY
     requestMode: json
 
