@@ -181,6 +181,12 @@ function aggregateSummary(type: RunType, result: unknown): Record<string, unknow
       ...(typeof root.referenceLabel === "string" ? { referenceLabel: root.referenceLabel } : {}),
       ...(Array.isArray(root.referencePolicies) ? { referencePolicies: structuredClone(root.referencePolicies) } : {}),
       summaries: structuredClone(root.summaries),
+      ...(Array.isArray(root.pairwiseComparisons) && root.pairwiseComparisons.length > 0
+        ? { pairwiseComparisons: structuredClone(root.pairwiseComparisons) }
+        : {}),
+      ...(Array.isArray(root.tagBreakdown) && root.tagBreakdown.length > 0
+        ? { tagBreakdown: structuredClone(root.tagBreakdown) }
+        : {}),
     };
   }
   if (!Array.isArray(root.thresholdResults)) throw new Error("Hybrid sweep result does not contain threshold results");

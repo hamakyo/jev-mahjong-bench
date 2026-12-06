@@ -1,6 +1,12 @@
 import { performance } from "node:perf_hooks";
 import type { MahjongAgent } from "../agents/agent.js";
-import type { AgentSummary, DecisionRecord, DecisionSample } from "../types.js";
+import type {
+  AgentSummary,
+  BenchmarkPairwiseComparison,
+  DecisionRecord,
+  DecisionSample,
+  TagBreakdownEntry,
+} from "../types.js";
 import { ProviderRequestError, type ProviderCallRecord } from "../providers/types.js";
 import type { PricingSnapshot } from "../providers/pricing.js";
 import { BudgetTracker, type BenchmarkStopReason } from "./budget.js";
@@ -13,7 +19,7 @@ import {
   validateCheckpointCompatibility,
   type LoadedCheckpoint,
 } from "./checkpoint.js";
-import { summarize } from "./metrics.js";
+import { computePairwiseComparisons, computeTagBreakdown, summarize } from "./metrics.js";
 import {
   isAbortError,
   resolveAgentRpm,
@@ -245,6 +251,8 @@ export interface RunBenchmarkOptions {
 export interface RunBenchmarkResult {
   records: DecisionRecord[];
   summaries: AgentSummary[];
+  pairwiseComparisons?: BenchmarkPairwiseComparison[];
+  tagBreakdown?: TagBreakdownEntry[];
   referenceLabel: string;
   referencePolicies: ReferencePolicyCount[];
   outDir: string;
@@ -401,6 +409,10 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
     ...(options.agentRpm && Object.keys(options.agentRpm).length > 0 ? { agentRpm: options.agentRpm } : {}),
   };
 
+  const agentOrder = summaries.map((summary) => summary.agentId);
+  const pairwiseComparisons = computePairwiseComparisons(records, agentOrder);
+  const tagBreakdown = computeTagBreakdown(options.samples, records, agentOrder);
+
   await writeReport(
     options.outDir,
     summaries,
@@ -409,11 +421,17 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<RunBen
     referenceLabel,
     referencePolicies,
     runStatus,
+    {
+      ...(pairwiseComparisons.length > 0 ? { pairwiseComparisons } : {}),
+      ...(tagBreakdown.length > 0 ? { tagBreakdown } : {}),
+    },
   );
 
   return {
     records,
     summaries,
+    ...(pairwiseComparisons.length > 0 ? { pairwiseComparisons } : {}),
+    ...(tagBreakdown.length > 0 ? { tagBreakdown } : {}),
     referenceLabel,
     referencePolicies,
     outDir: options.outDir,

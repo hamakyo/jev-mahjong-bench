@@ -301,6 +301,50 @@ export interface PairwiseComparison {
   rankDifferenceInterval?: ConfidenceInterval;
 }
 
+export interface ExactMatchRateCi95 {
+  lower: number;
+  upper: number;
+}
+
+export interface BenchmarkPairwiseComparison {
+  leftAgentId: string;
+  rightAgentId: string;
+  pairedSamples: number;
+  bothCorrect: number;
+  leftOnlyCorrect: number;
+  rightOnlyCorrect: number;
+  bothIncorrect: number;
+  discordant: number;
+  leftExactMatchRate: number;
+  rightExactMatchRate: number;
+  exactMatchRateDiff: number;
+  statistic: number;
+  pValue: number;
+  method: "mcnemar-exact";
+  significantAt05: boolean;
+}
+
+export interface TagAgentBreakdown {
+  agentId: string;
+  decisions: number;
+  successes: number;
+  successRate: number;
+  legalActionRate: number;
+  referenceCount: number;
+  exactMatches: number;
+  exactMatchRate?: number;
+  exactMatchRateCi95?: ExactMatchRateCi95;
+  averageConfidence?: number;
+  referenceEce?: number;
+  brierScore?: number;
+}
+
+export interface TagBreakdownEntry {
+  tag: string;
+  sampleCount: number;
+  agents: TagAgentBreakdown[];
+}
+
 export interface AgentSummary {
   agentId: string;
   decisions: number;
@@ -310,6 +354,7 @@ export interface AgentSummary {
   referenceCount: number;
   exactMatches: number;
   exactMatchRate?: number;
+  exactMatchRateCi95?: ExactMatchRateCi95;
   meanLatencyMs: number;
   p50LatencyMs: number;
   p95LatencyMs: number;
