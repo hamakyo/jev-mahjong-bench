@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgents } from "./agents/registry.js";
@@ -241,6 +242,54 @@ async function runDatasetImport(argv: string[]): Promise<void> {
   const args = ["--input", required(flags, "input"), "--platform", required(flags, "platform"), "--out", required(flags, "out")];
   if (flags["game-id"]) args.push("--game-id", flags["game-id"]!);
   await runPython("jev_mahjong_bench.importer", args);
+}
+
+async function runDatasetGenerate(argv: string[]): Promise<void> {
+  const flags = parseFlags(argv);
+  const seed = integer(flags, "seed", 42);
+  const games = integer(flags, "games", 20);
+  if (games < 1) throw new Error("--games must be a positive integer");
+  const rule = flags.rule ?? "tenhou";
+  if (rule !== "tenhou" && rule !== "majsoul") {
+    throw new Error("--rule must be tenhou or majsoul");
+  }
+  const mode = flags.mode ?? "4p-red-east";
+  if (mode !== "4p-red-single" && mode !== "4p-red-east" && mode !== "4p-red-half") {
+    throw new Error("--mode must be 4p-red-single, 4p-red-east, or 4p-red-half");
+  }
+  const minLegalActions = integer(flags, "min-legal-actions", 2);
+  if (minLegalActions < 1) throw new Error("--min-legal-actions must be a positive integer");
+  const maxSamples = flags["max-samples"] === undefined ? undefined : integer(flags, "max-samples", 0);
+  if (maxSamples !== undefined && maxSamples < 1) {
+    throw new Error("--max-samples must be a positive integer");
+  }
+  const outPath = resolve(required(flags, "out"));
+  const mortalConfig = flags["mortal-config"] ? resolve(flags["mortal-config"]!) : undefined;
+
+  const baseArgs = [
+    "--seed", String(seed),
+    "--games", String(games),
+    "--rule", rule,
+    "--mode", mode,
+    "--min-legal-actions", String(minLegalActions),
+    ...(maxSamples !== undefined ? ["--max-samples", String(maxSamples)] : []),
+  ];
+
+  if (!mortalConfig) {
+    const summary = await runPythonJson("jev_mahjong_bench.generator", [...baseArgs, "--out", outPath]);
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  const scratch = await mkdtemp(join(tmpdir(), "jev-dataset-generate-"));
+  const intermediatePath = join(scratch, "generated.jsonl");
+  try {
+    const summary = await runPythonJson("jev_mahjong_bench.generator", [...baseArgs, "--out", intermediatePath]);
+    const mortalResult = await addMortalReferences(intermediatePath, outPath, mortalConfig);
+    console.log(JSON.stringify({ ...summary, samples: mortalResult.samples, referenceMetadata: mortalResult.policy }, null, 2));
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 async function runDatasetValidate(argv: string[]): Promise<void> {
@@ -501,6 +550,7 @@ async function main(): Promise<void> {
   const command = argv[0];
   if (!command || command.startsWith("--") || command === "bench") return runBench(command === "bench" ? argv.slice(1) : argv);
   if (command === "dataset:import") return runDatasetImport(argv.slice(1));
+  if (command === "dataset:generate") return runDatasetGenerate(argv.slice(1));
   if (command === "dataset:validate") return runDatasetValidate(argv.slice(1));
   if (command === "dataset:stats") return runDatasetStats(argv.slice(1));
   if (command === "dataset:split") return runDatasetSplit(argv.slice(1));

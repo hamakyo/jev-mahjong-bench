@@ -31,6 +31,7 @@ export interface DatasetStats {
   byRound: Record<string, number>;
   legalActionCount: { min: number; max: number; mean: number; distribution: Record<string, number> };
   referencePolicies: Record<string, number>;
+  byTag?: Record<string, number>;
 }
 
 export interface DatasetSplitOptions {
@@ -121,6 +122,7 @@ export async function datasetStats(path: string): Promise<DatasetStats> {
   const byRound: Record<string, number> = {};
   const distribution: Record<string, number> = {};
   const referencePolicies: Record<string, number> = {};
+  const byTag: Record<string, number> = {};
   const counts: number[] = [];
   for (const sample of samples) {
     const p = sample.provenance;
@@ -138,6 +140,9 @@ export async function datasetStats(path: string): Promise<DatasetStats> {
     counts.push(count);
     increment(distribution, String(count));
     if (sample.referenceMetadata) increment(referencePolicies, sample.referenceMetadata.name);
+    if (sample.tags?.length) {
+      for (const tag of new Set(sample.tags)) increment(byTag, tag);
+    }
   }
   const total = counts.reduce((sum, value) => sum + value, 0);
   return {
@@ -157,6 +162,7 @@ export async function datasetStats(path: string): Promise<DatasetStats> {
       distribution: sortedRecord(distribution),
     },
     referencePolicies: sortedRecord(referencePolicies),
+    ...(Object.keys(byTag).length > 0 ? { byTag: sortedRecord(byTag) } : {}),
   };
 }
 

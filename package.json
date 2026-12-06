@@ -13,6 +13,7 @@
     "bench": "tsx src/cli.ts",
     "bench:sample": "tsx src/cli.ts --agents random --dataset datasets/sample.jsonl --out results/sample",
     "dataset:import": "tsx src/cli.ts dataset:import",
+    "dataset:generate": "tsx src/cli.ts dataset:generate",
     "dataset:validate": "tsx src/cli.ts dataset:validate",
     "dataset:stats": "tsx src/cli.ts dataset:stats",
     "dataset:split": "tsx src/cli.ts dataset:split",
@@ -25,6 +26,7 @@
     "benchmark:publish": "tsx src/publish-cli.ts",
     "web": "tsx src/cli.ts web",
     "test": "vitest run",
+    "test:python": "uv run --project . python -m unittest discover -s python/tests -v",
     "typecheck": "tsc --noEmit",
     "check": "pnpm typecheck && pnpm test",
     "test:layout": "tsx tests/browser/table-layout.ts"

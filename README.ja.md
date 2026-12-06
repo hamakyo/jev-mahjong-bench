@@ -169,6 +169,10 @@ Tenhou XMLや雀魂protobufからMJAI JSONLへ変換する工程は外部工程�
 します。ディレクトリを指定した場合は辞書順で再帰処理します。
 
 ```bash
+# 固定シード自己対局から再現可能な標準データセットを生成する（局面タグ自動付与、任意で --mortal-config 指定可）
+pnpm dataset:generate -- --seed 42 --games 20 --rule tenhou --out datasets/standard-seed42.jsonl
+pnpm dataset:validate -- --dataset datasets/standard-seed42.jsonl
+
 pnpm dataset:import -- \
   --input path/to/replays \
   --platform tenhou \

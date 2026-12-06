@@ -212,6 +212,9 @@ Plain and gzip-compressed files are supported; directories are processed
 recursively in dictionary order.
 
 ```bash
+pnpm dataset:generate -- --seed 42 --games 20 --rule tenhou --out datasets/standard-seed42.jsonl
+pnpm dataset:validate -- --dataset datasets/standard-seed42.jsonl
+
 pnpm dataset:import -- \
   --input path/to/replays \
   --platform tenhou \
@@ -296,7 +299,7 @@ response-triggering event; the adapter drains intermediate pass/call responses
 and uses the final discard response for the requested state. Illegal,
 malformed, crashed, or timed out responses are explicit errors.
 
-Each run writes `report.json` and `report.md`.
+Each run writes `report.json` and `report.md` (including Wilson 95% confidence intervals `exactMatchRateCi95`, pairwise exact McNemar significance tests `pairwiseComparisons` when comparing two or more agents on reference-labeled samples, and per-tag metrics `tagBreakdown` when samples include `tags`). Run `pnpm test:python` to execute the Python importer/validator/generator test suite.
 
 ## Full-game tournament
 
