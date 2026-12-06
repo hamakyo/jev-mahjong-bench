@@ -151,7 +151,19 @@ describe("Web UI run orchestration", () => {
       expect(datasetResponse).toEqual(expect.arrayContaining([
         expect.objectContaining({ path: "datasets/sample.jsonl", valid: true, samples: expect.any(Number), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) }),
       ]));
-      expect(await (await fetch(`${origin}/api/benchmarks`)).json()).toEqual({ benchmarks: [] });
+      const benchmarkResponse = await (await fetch(`${origin}/api/benchmarks`)).json();
+      expect(benchmarkResponse.benchmarks).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          path: "benchmarks/tournament/2026-12-06-3dec-vs-random-rpm18-ec99c6",
+          manifest: expect.objectContaining({
+            schemaVersion: 1,
+            id: "3dec-vs-random-rpm18-20261206-ec99c6",
+            runType: "tournament",
+            category: "tournament",
+            rawArtifacts: { included: false, policy: "external-release-or-actions-artifact" },
+          }),
+        }),
+      ]));
       const templates = await (await fetch(`${origin}/api/templates`)).json();
       expect(templates.templates).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: "decision-benchmark", type: "benchmark" }),

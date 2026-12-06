@@ -31,6 +31,12 @@ When omitted, they are derived from the run type and agent IDs. Repeating the
 same publication is idempotent; a different run may not overwrite an existing
 publication path.
 
+## Published records
+
+| Date | Category | Record | Scope | Report |
+| --- | --- | --- | --- | --- |
+| 2026-12-06 | `tournament` | [`2026-12-06-3dec-vs-random-rpm18-ec99c6`](tournament/2026-12-06-3dec-vs-random-rpm18-ec99c6/) | Pilot baseline: 1 paired run (4 rotated East-only games, 24 hands, 2,081 decisions, 0 errors; `jev`, `gemini-decision`, `openai-decision`, `random`, `--agent-rpm gemini-decision=18`) | [`report.md`](tournament/2026-12-06-3dec-vs-random-rpm18-ec99c6/report.md) |
+
 ## Retention and safety policy
 
 Only aggregate results belong in Git. Do not add raw decisions, game logs,
