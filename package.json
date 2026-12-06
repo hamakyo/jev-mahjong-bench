@@ -1,8 +1,8 @@
 {
   "name": "jev-mahjong-bench",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
-  "description": "Benchmark Jev and GPT on riichi mahjong discard decisions.",
+  "description": "Reproducible riichi mahjong decision benchmark and four-player tournament harness for Decision APIs, LLMs, Hybrid agents, and Mortal.",
   "type": "module",
   "license": "MIT",
   "packageManager": "pnpm@10.34.5",
