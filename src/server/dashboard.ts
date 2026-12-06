@@ -59,6 +59,8 @@ export const webDashboardHtml = `<!doctype html>
             <label><span data-i18n="form.seatPolicy">Seat policy</span><select name="seatPolicy"><option value="rotate" data-i18n="form.rotate">Rotate</option><option value="fixed" data-i18n="form.fixed">Fixed</option></select></label>
             <label><span data-i18n="form.seed">Seed</span><input name="tournamentSeed" type="number" min="0" value="42"></label>
             <label><span data-i18n="form.timeout">Timeout (ms)</span><input name="timeoutMs" type="number" min="1" value="60000"></label>
+            <label><span data-i18n="form.rpm">RPM limit (optional)</span><input name="tournamentRpm" type="number" min="0.1" step="any" placeholder="60"></label>
+            <label class="wide"><span data-i18n="form.agentRpm">Per-agent RPM (optional)</span><input name="tournamentAgentRpm" placeholder="gemini-decision=18,openai-decision=120,jev=120"></label>
           </div>
           <div data-fields="benchmark" class="field-group" hidden>
             <label class="wide"><span data-i18n="form.agents">Agents</span><input name="agents" value="random"><small data-i18n="form.agentsHelp">Comma-separated agent or model IDs.</small></label>
@@ -260,7 +262,7 @@ export const webDashboardJs = `(function(){
   function setFormValue(form,name,value){const field=form.elements[name];if(!field||value===undefined||value===null)return;if(Array.isArray(value))field.value=value.join(",");else if(typeof value==="object")field.value=Object.entries(value).map(([k,v])=>k+"="+v).join(",");else field.value=String(value);}
   function applyTemplate(template){
     const form=$("run-form");form.reset();setFormValue(form,"type",template.type);setFields();const config=template.config||{};
-    const names=template.type==="tournament"?{seats:"seats",games:"games",pairedRuns:"pairedRuns",mode:"mode",rule:"rule",seatPolicy:"seatPolicy",seed:"tournamentSeed",timeoutMs:"timeoutMs"}:template.type==="benchmark"?{agents:"agents",dataset:"benchmarkDataset",concurrency:"concurrency",seed:"benchmarkSeed",maxCostUsd:"maxCostUsd",rpm:"rpm",agentRpm:"agentRpm",resume:"resume"}:{dataset:"sweepDataset",thresholds:"thresholds",cacheIn:"cacheIn"};
+    const names=template.type==="tournament"?{seats:"seats",games:"games",pairedRuns:"pairedRuns",mode:"mode",rule:"rule",seatPolicy:"seatPolicy",seed:"tournamentSeed",timeoutMs:"timeoutMs",rpm:"tournamentRpm",agentRpm:"tournamentAgentRpm"}:template.type==="benchmark"?{agents:"agents",dataset:"benchmarkDataset",concurrency:"concurrency",seed:"benchmarkSeed",maxCostUsd:"maxCostUsd",rpm:"rpm",agentRpm:"agentRpm",resume:"resume"}:{dataset:"sweepDataset",thresholds:"thresholds",cacheIn:"cacheIn"};
     for(const [key,name] of Object.entries(names))setFormValue(form,name,config[key]);for(const name of ["models","pricing","hybridThreshold","hybridPrimary","hybridFallback","mortalConfig"])setFormValue(form,name,config[name]);state.selectedTemplate=template.id;renderTemplates();
   }
   async function renderComparison(){
@@ -301,7 +303,7 @@ export const webDashboardJs = `(function(){
   function optional(form,name){const value=form.elements[name]?.value?.trim();return value||undefined;}
   $("run-form").addEventListener("submit",async(event)=>{
     event.preventDefault();const form=event.currentTarget;const type=form.elements.type.value;let config;
-    if(type==="tournament"){config={seats:form.elements.seats.value,games:Number(form.elements.games.value),mode:form.elements.mode.value,rule:form.elements.rule.value,seatPolicy:form.elements.seatPolicy.value,seed:Number(form.elements.tournamentSeed.value),timeoutMs:Number(form.elements.timeoutMs.value)};const pairedRuns=optional(form,"pairedRuns");if(pairedRuns!==undefined)config.pairedRuns=Number(pairedRuns);}
+    if(type==="tournament"){config={seats:form.elements.seats.value,games:Number(form.elements.games.value),mode:form.elements.mode.value,rule:form.elements.rule.value,seatPolicy:form.elements.seatPolicy.value,seed:Number(form.elements.tournamentSeed.value),timeoutMs:Number(form.elements.timeoutMs.value)};const pairedRuns=optional(form,"pairedRuns");if(pairedRuns!==undefined)config.pairedRuns=Number(pairedRuns);const rpm=optional(form,"tournamentRpm");if(rpm!==undefined)config.rpm=Number(rpm);const agentRpm=optional(form,"tournamentAgentRpm");if(agentRpm!==undefined)config.agentRpm=agentRpm;}
     else if(type==="benchmark"){config={agents:form.elements.agents.value,dataset:form.elements.benchmarkDataset.value,concurrency:Number(form.elements.concurrency.value),seed:Number(form.elements.benchmarkSeed.value)};const maxCostUsd=optional(form,"maxCostUsd");if(maxCostUsd!==undefined)config.maxCostUsd=Number(maxCostUsd);const rpm=optional(form,"rpm");if(rpm!==undefined)config.rpm=Number(rpm);const agentRpm=optional(form,"agentRpm");if(agentRpm!==undefined)config.agentRpm=agentRpm;if(form.elements.resume?.value==="true")config.resume=true;}
     else config={dataset:form.elements.sweepDataset.value,thresholds:form.elements.thresholds.value,cacheIn:optional(form,"cacheIn")};
     for(const name of ["models","pricing","hybridPrimary","hybridFallback","mortalConfig"]){const value=optional(form,name);if(value)config[name]=value;}

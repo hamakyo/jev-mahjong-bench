@@ -11,7 +11,14 @@ import type {
 } from "../types.js";
 import type { ProviderCallRecord } from "../providers/types.js";
 import { canonicalJson } from "../mjai/tiles.js";
-import { createGameAgent, type GameAgentWithMetadata } from "../agents/game.js";
+import { createGameAgent, type GameAgentFactoryOptions, type GameAgentWithMetadata } from "../agents/game.js";
+import {
+  AgentRateLimiterPool,
+  createAbortError,
+  validateRpm,
+  type RateLimiter,
+  type RateLimiterClock,
+} from "../benchmark/rate-limit.js";
 import {
   decisionAgentHybridSettings,
   decisionAgentTournamentMetadata,
@@ -48,6 +55,8 @@ export interface TournamentOptions {
   seatPolicy: "rotate" | "fixed";
   out: string;
   timeoutMs: number;
+  rpm?: number;
+  agentRpm?: Readonly<Record<string, number>>;
   hybridThreshold?: number;
   hybridPrimary?: HybridPrimaryAgentId;
   hybridFallbackModel?: string;
@@ -63,6 +72,13 @@ export interface TournamentObserver {
 export interface TournamentRuntime {
   observer?: TournamentObserver;
   control?: TournamentControl;
+  clock?: RateLimiterClock;
+  signal?: AbortSignal;
+  createAgent?: (
+    name: string,
+    seed: number,
+    options: GameAgentFactoryOptions,
+  ) => GameAgentWithMetadata;
 }
 
 export interface ScheduledTournamentGame {
@@ -286,26 +302,43 @@ export function serializedAgentAct(
   };
 }
 
-export function timeout<T>(call: AgentCall<T>, timeoutMs: number): Promise<T> {
+export function timeout<T>(call: AgentCall<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    call.cancel();
+    return Promise.reject(createAbortError(signal.reason));
+  }
   return new Promise<T>((resolvePromise, reject) => {
     let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      call.cancel();
+      reject(createAbortError(signal?.reason));
+    };
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanup();
       call.cancel();
       const error = new Error(`agent exceeded ${timeoutMs}ms timeout`);
       error.name = "TimeoutError";
       reject(error);
     }, timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
     call.promise.then((value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       resolvePromise(value);
     }, (error: unknown) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(error);
     });
   });
@@ -400,19 +433,21 @@ function emitLive(observer: TournamentObserver | undefined, event: TournamentEve
   }
 }
 
-async function decide(
+export interface DecideOptions {
+  rateLimiter?: RateLimiter;
+  signal?: AbortSignal;
+}
+
+export async function decide(
   observation: GameObservation,
   agent: GameAgentWithMetadata,
   timeoutMs: number,
   tails: AgentCallTails,
+  options: DecideOptions = {},
 ): Promise<{ action: GameAction; record: GameDecisionRecord; diagnostics?: LiveDecisionDiagnostics }> {
-  const started = performance.now();
-  // A contract failure can happen before serializedAgentAct starts the
-  // provider. Clear per-call diagnostics so a previous turn is never copied
-  // into this failed decision record.
-  agent.lastMetadata = undefined;
-  agent.lastUsage = undefined;
-  agent.lastDiagnostics = undefined;
+  const { rateLimiter, signal } = options;
+  if (signal?.aborted) throw createAbortError(signal.reason);
+
   let inputDiagnostics: GameInputDiagnostics = {
     decisionInputBytes: 0,
     stateBytes: 0,
@@ -437,16 +472,40 @@ async function decide(
     inputContractError = reason;
     if (reason instanceof LlmInputContractError) inputDiagnostics = reason.diagnostics;
   }
+
+  // Acquire the per-agent RPM slot BEFORE starting the latency clock or per-move timeout
+  // so pacing delays do not distort latency metrics or trigger false timeouts.
+  if (!inputContractError && rateLimiter) {
+    await rateLimiter.acquire(signal);
+  }
+  if (signal?.aborted) throw createAbortError(signal.reason);
+
+  // A contract failure can happen before serializedAgentAct starts the
+  // provider. Clear per-call diagnostics so a previous turn is never copied
+  // into this failed decision record.
+  agent.lastMetadata = undefined;
+  agent.lastUsage = undefined;
+  agent.lastProviderCalls = undefined;
+  agent.lastDiagnostics = undefined;
+
+  const started = performance.now();
   try {
     if (inputContractError) throw inputContractError;
     call = serializedAgentAct(agent, observation, tails);
-    const result = await timeout(call, timeoutMs);
+    const result = await timeout(call, timeoutMs, signal);
     requestedActionId = result.action;
     callMetadata = result.metadata;
     callUsage = result.usage;
     callProviderCalls = result.providerCalls;
     callDiagnostics = result.diagnostics;
   } catch (reason) {
+    if (signal?.aborted) {
+      if (call) {
+        call.cancel();
+        await waitForCancelledCall(call);
+      }
+      throw createAbortError(signal.reason);
+    }
     if (reason instanceof Error && reason.name === "TimeoutError" && call) {
       await waitForCancelledCall(call);
     }
@@ -459,6 +518,7 @@ async function decide(
     callProviderCalls = agent.lastProviderCalls ? structuredClone(agent.lastProviderCalls) : undefined;
     callDiagnostics = agent.lastDiagnostics;
   }
+  const latencyMs = performance.now() - started;
   const requested = requestedActionId ? observation.legalActions.find((action) => action.id === requestedActionId) : undefined;
   if (!requested && !fallbackReason) fallbackReason = "illegal-action";
   const applied = requested ?? fallbackAction(observation);
@@ -474,7 +534,7 @@ async function decide(
     appliedAction: applied.mjai,
     isLegal: Boolean(requested),
     ...(fallbackReason ? { fallbackReason } : {}),
-    latencyMs: performance.now() - started,
+    latencyMs,
     decisionInputBytes: inputDiagnostics.decisionInputBytes,
     stateBytes: inputDiagnostics.stateBytes,
     recentEventCount: inputDiagnostics.recentEventCount,
@@ -552,24 +612,32 @@ async function runGame(
   observer: TournamentObserver | undefined,
   totalGames: number,
   control: TournamentControl | undefined,
+  rateLimiters: AgentRateLimiterPool,
+  signal: AbortSignal | undefined,
+  agentFactory: (name: string, seed: number, options: GameAgentFactoryOptions) => GameAgentWithMetadata,
 ): Promise<{ result: TournamentGameResult; records: GameDecisionRecord[]; events: unknown[] }> {
+  if (signal?.aborted) throw createAbortError(signal.reason);
   const bridge = new RiichiEnvBridge();
   const agents: GameAgentWithMetadata[] = [];
+  const seatRateLimiters: Array<RateLimiter | undefined> = [];
   const records: GameDecisionRecord[] = [];
   const agentCallTails: AgentCallTails = new WeakMap();
   let observations: GameObservation[] = [];
   let done = false;
   try {
     for (const [seat, name] of game.seats.entries()) {
-      agents.push(createGameAgent(name, game.seed + seat, {
+      const agent = agentFactory(name, game.seed + seat, {
         ...(options.mortalConfig ? { mortalConfig: options.mortalConfig } : {}),
         ...(options.hybridThreshold !== undefined ? { hybridThreshold: options.hybridThreshold } : {}),
         ...(options.hybridPrimary ? { hybridPrimary: options.hybridPrimary } : {}),
         ...(options.hybridFallbackModel ? { hybridFallbackModel: options.hybridFallbackModel } : {}),
         ...(options.modelRegistry ? { modelRegistry: options.modelRegistry } : {}),
-      }));
+      });
+      agents.push(agent);
+      seatRateLimiters.push(rateLimiters.forAgent(agent.id, name.trim()));
     }
     await control?.enter("game-start");
+    if (signal?.aborted) throw createAbortError(signal.reason);
     const started = await bridge.startGame({ gameId: game.gameId, mode: options.mode, rule: options.rule, seed: game.seed });
     ({ observations, done } = started);
     emitLive(observer, {
@@ -598,9 +666,11 @@ async function runGame(
     control?.completePhase("game-start", done ? "game-end" : "decision-batch");
     let guard = 0;
     while (!done) {
+      if (signal?.aborted) throw createAbortError(signal.reason);
       if (++guard > 20_000) throw new Error("RiichiEnv game exceeded the safety turn limit");
       if (!observations.length) throw new Error("RiichiEnv returned no pending observations before game end");
       await control?.enter("decision-batch");
+      if (signal?.aborted) throw createAbortError(signal.reason);
       const decisions = await Promise.all(
         observations
           .slice()
@@ -608,6 +678,7 @@ async function runGame(
           .map(async (observation) => {
             const agent = agents[observation.player];
             if (!agent) throw new Error(`No agent for player ${observation.player}`);
+            const rateLimiter = seatRateLimiters[observation.player];
             emitLive(observer, {
               schemaVersion: 1,
               type: "decision:start",
@@ -624,7 +695,10 @@ async function runGame(
                 newEvents: observation.newEvents,
               },
             });
-            const decision = await decide(observation, agent, options.timeoutMs, agentCallTails);
+            const decision = await decide(observation, agent, options.timeoutMs, agentCallTails, {
+              ...(rateLimiter ? { rateLimiter } : {}),
+              ...(signal ? { signal } : {}),
+            });
             emitLive(observer, {
               schemaVersion: 1,
               type: "decision:end",
@@ -657,6 +731,7 @@ async function runGame(
       const actions = new Map(decisions.map((decision) => [decision.record.player, decision.action]));
       control?.completePhase("decision-batch", "environment-step");
       await control?.enter("environment-step");
+      if (signal?.aborted) throw createAbortError(signal.reason);
       const stepped = await bridge.step(actions);
       ({ observations, done } = stepped);
       for (const event of stepped.events) {
@@ -738,6 +813,12 @@ function validateOptions(options: TournamentOptions): void {
   if (options.rule !== "tenhou") throw new Error("v1 tournament supports only --rule tenhou");
   if (options.seatPolicy !== "rotate" && options.seatPolicy !== "fixed") throw new Error("--seat-policy must be rotate or fixed");
   if (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1) throw new Error("--timeout-ms must be positive");
+  if (options.rpm !== undefined) validateRpm(options.rpm, "--rpm");
+  if (options.agentRpm) {
+    for (const [agentId, value] of Object.entries(options.agentRpm)) {
+      validateRpm(value, `--agent-rpm (${agentId})`);
+    }
+  }
   if (options.hybridThreshold !== undefined && (!Number.isFinite(options.hybridThreshold) || options.hybridThreshold < 0 || options.hybridThreshold > 1)) {
     throw new Error("--hybrid-threshold must be a finite number between 0 and 1");
   }
@@ -794,7 +875,18 @@ export async function runTournament(options: TournamentOptions, runtime: Tournam
     ...new Set(parsedHybrids.map((spec) => spec.primary ?? hybridPrimary)),
   ];
   // Resolve IDs and credentials before constructing RiichiEnvBridge in runGame.
-  modelRegistry.validateSelected(selectedIds);
+  if (!runtime.createAgent) {
+    modelRegistry.validateSelected(selectedIds);
+  }
+  const agentFactory = runtime.createAgent ?? createGameAgent;
+  const rateLimiters = new AgentRateLimiterPool({
+    ...(effectiveOptions.rpm !== undefined ? { rpm: effectiveOptions.rpm } : {}),
+    ...(effectiveOptions.agentRpm ? { agentRpm: effectiveOptions.agentRpm } : {}),
+    ...(runtime.clock ? { clock: runtime.clock } : {}),
+  });
+  const normalizedAgentRpm = effectiveOptions.agentRpm && Object.keys(effectiveOptions.agentRpm).length > 0
+    ? Object.fromEntries(Object.entries(effectiveOptions.agentRpm).sort(([left], [right]) => left.localeCompare(right)))
+    : undefined;
   const schedule = buildTournamentSchedule(effectiveOptions);
   const output = resolve(effectiveOptions.out);
   const replay = new ReplayRecorder(output);
@@ -818,6 +910,8 @@ export async function runTournament(options: TournamentOptions, runtime: Tournam
       timeoutMs: effectiveOptions.timeoutMs,
       pairedRuns: effectiveOptions.pairedRuns ?? null,
       registryHash: modelRegistry.hash,
+      ...(effectiveOptions.rpm !== undefined ? { rpm: effectiveOptions.rpm } : {}),
+      ...(normalizedAgentRpm ? { agentRpm: { ...normalizedAgentRpm } } : {}),
     },
     schedule: schedule.map(({ index, gameId, seed, baseSeed, pairId, rotationIndex, seats }) => ({
       index,
@@ -835,7 +929,17 @@ export async function runTournament(options: TournamentOptions, runtime: Tournam
     const allResults: TournamentGameResult[] = [];
     const allRecords: GameDecisionRecord[] = [];
     for (const game of schedule) {
-      const finished = await runGame(effectiveOptions, game, observer, totalGames, runtime.control);
+      if (runtime.signal?.aborted) throw createAbortError(runtime.signal.reason);
+      const finished = await runGame(
+        effectiveOptions,
+        game,
+        observer,
+        totalGames,
+        runtime.control,
+        rateLimiters,
+        runtime.signal,
+        agentFactory,
+      );
       allResults.push(finished.result);
       allRecords.push(...finished.records);
       const eventLines = finished.events.map((event) => JSON.stringify(event)).join("\n") + "\n";
@@ -876,6 +980,8 @@ export async function runTournament(options: TournamentOptions, runtime: Tournam
         currency: effectiveOptions.pricing.currency,
         sha256: effectiveOptions.pricing.sha256,
       } : null,
+      ...(effectiveOptions.rpm !== undefined ? { rpm: effectiveOptions.rpm } : {}),
+      ...(normalizedAgentRpm ? { agentRpm: { ...normalizedAgentRpm } } : {}),
       ...(hybridThreshold !== undefined ? { hybridThreshold } : {}),
       ...(hybridTournamentAgents(options).length ? { hybridAgents: hybridTournamentAgents(options) } : {}),
     };

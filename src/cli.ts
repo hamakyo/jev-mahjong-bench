@@ -398,6 +398,12 @@ async function tournamentOptionsFromFlags(flags: Flags): Promise<TournamentOptio
   const hasGames = flags.games !== undefined;
   const hasPairedRuns = flags["paired-runs"] !== undefined;
   if (hasGames && hasPairedRuns) throw new Error("--games and --paired-runs are mutually exclusive");
+  const rpm = flags.rpm === undefined
+    ? undefined
+    : validateRpm(Number(flags.rpm.trim()), "--rpm");
+  const agentRpm = flags["agent-rpm"] === undefined
+    ? undefined
+    : parseAgentRpm(flags["agent-rpm"]!);
   const hybridThreshold = flags["hybrid-threshold"] === undefined
     ? (seats.some((seat) => isHybridAgentSpec(seat)) ? DEFAULT_HYBRID_THRESHOLD : undefined)
     : Number.parseFloat(flags["hybrid-threshold"]!);
@@ -416,6 +422,8 @@ async function tournamentOptionsFromFlags(flags: Flags): Promise<TournamentOptio
     seatPolicy: (flags["seat-policy"] ?? "rotate") as "rotate" | "fixed",
     out: required(flags, "out"),
     timeoutMs: integer(flags, "timeout-ms", 60_000),
+    ...(rpm !== undefined ? { rpm } : {}),
+    ...(agentRpm ? { agentRpm } : {}),
     modelRegistry,
     ...(pricing ? { pricing } : {}),
     ...(hybridPrimary ? { hybridPrimary } : {}),
@@ -443,6 +451,7 @@ async function runTournamentWatchCommand(argv: string[]): Promise<void> {
   const hub = new LiveEventHub();
   const snapshots = new SnapshotStore(hub.streamId);
   const control = new TournamentControl();
+  const abortController = new AbortController();
   const liveServer = createLiveServer({ hub, snapshots, control, host, port });
   const actualPort = await liveServer.listen();
   console.log(`Live tournament dashboard: http://${host}:${actualPort}/`);
@@ -450,6 +459,7 @@ async function runTournamentWatchCommand(argv: string[]): Promise<void> {
   const stop = async (exitCode?: number) => {
     if (stopping) return;
     stopping = true;
+    abortController.abort(new Error("live tournament stopped"));
     control.close(new Error("live tournament stopped"));
     await liveServer.close().catch(() => undefined);
     if (exitCode !== undefined) process.exitCode = exitCode;
@@ -463,6 +473,7 @@ async function runTournamentWatchCommand(argv: string[]): Promise<void> {
         emit: (event) => snapshots.apply(hub.emit(event)),
       },
       control,
+      signal: abortController.signal,
     });
     if (exitOnComplete) await stop();
   } catch (error) {
