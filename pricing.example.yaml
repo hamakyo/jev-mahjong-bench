@@ -1,28 +1,48 @@
 # A pinned pricing snapshot. Values are USD per 1,000 tokens.
-snapshotId: example-2026-09-22
-asOf: 2026-09-22
+# Copy to pricing.yaml and verify rates against your provider billing page
+# before using --max-cost-usd or publishing cost comparisons.
+snapshotId: example-2026-12-06
+asOf: 2026-12-06
 currency: USD
 models:
-  openai-luna:
-    inputPer1kTokens: 0.001
-    outputPer1kTokens: 0.004
-    cacheReadInputPer1kTokens: 0.0005
-  claude-sonnet:
-    inputPer1kTokens: 0.003
-    outputPer1kTokens: 0.015
-  deepseek:
-    inputPer1kTokens: 0.00028
-    outputPer1kTokens: 0.00042
+  # Decision APIs
+  # Gemini Decisions: $0.10 / 1M input tokens, $0 output.
   gemini-decision-1:
     inputPer1kTokens: 0.0001
     outputPer1kTokens: 0
+
+  # OpenAI Decisions: $0.10 / 1M input, $0.01 / 1M cached input, $0 output.
   gpt-6-luna:
     inputPer1kTokens: 0.0001
     outputPer1kTokens: 0
     cacheReadInputPer1kTokens: 0.00001
+
   # Optional: add your contracted TypeSafe AI / Jev rates under key "jev"
   # (matches providerId="jev", modelId="jev") to enable costPerDecisionUsd
   # and --max-cost-usd budget guarding for Jev runs.
   # jev:
   #   inputPer1kTokens: 0.0001
   #   outputPer1kTokens: 0.0001
+
+  # Generic LLM providers (matched by modelId, providerId:model, or model)
+  # DeepSeek V4.1 Flash (peak: $0.30 / $1.20 / $0.006 per 1M; off-peak is 50% off).
+  deepseek-flash:
+    inputPer1kTokens: 0.0003
+    outputPer1kTokens: 0.0012
+    cacheReadInputPer1kTokens: 0.000006
+
+  # DeepSeek V4 Pro (peak: $1.32 / $3.96 / $0.044 per 1M; off-peak is 50% off).
+  deepseek-v4-pro:
+    inputPer1kTokens: 0.00132
+    outputPer1kTokens: 0.00396
+    cacheReadInputPer1kTokens: 0.000044
+
+  # Illustrative generic LLM entries; replace with your contracted/current rates.
+  openai-luna:
+    inputPer1kTokens: 0.001
+    outputPer1kTokens: 0.004
+    cacheReadInputPer1kTokens: 0.0005
+
+  claude-sonnet:
+    inputPer1kTokens: 0.003
+    outputPer1kTokens: 0.015

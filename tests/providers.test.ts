@@ -35,7 +35,8 @@ describe("model registry", () => {
   it("ships the documented GPT Luna and DeepSeek model IDs", async () => {
     const registry = loadModelRegistryFromYaml(await readFile("models.example.yaml", "utf8"));
     expect(registry.resolve("gptluna")).toMatchObject({ provider: "openai", model: "gpt-5.6-luna" });
-    expect(registry.resolve("deepseek")).toMatchObject({ provider: "openai-compatible", model: "deepseek-chat" });
+    expect(registry.resolve("deepseek")).toMatchObject({ provider: "openai-compatible", model: "deepseek-flash" });
+    expect(registry.resolve("deepseek-pro")).toMatchObject({ provider: "openai-compatible", model: "deepseek-v4-pro" });
   });
 });
 
