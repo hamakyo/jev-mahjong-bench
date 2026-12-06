@@ -37,6 +37,8 @@ export interface TournamentSettingsSnapshot {
   timeoutMs: number;
   pairedRuns: number | null;
   registryHash?: string;
+  rpm?: number;
+  agentRpm?: Record<string, number>;
 }
 
 export interface TournamentStartEvent extends LiveEventBase {

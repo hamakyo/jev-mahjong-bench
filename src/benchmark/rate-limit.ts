@@ -84,21 +84,81 @@ export function formatAgentRpm(map: Readonly<Record<string, number>>): string {
     .join(",");
 }
 
+export interface ResolvedAgentRpm {
+  rpm: number;
+  key: string;
+}
+
+export function resolveAgentRpmMatch(
+  agentId: string,
+  requestedName: string | undefined,
+  defaultRpm: number | undefined,
+  agentRpm: Readonly<Record<string, number>> | undefined,
+): ResolvedAgentRpm | undefined {
+  if (agentRpm) {
+    if (agentRpm[agentId] !== undefined) return { rpm: agentRpm[agentId]!, key: `agent-rpm:${agentId}` };
+    if (requestedName && agentRpm[requestedName] !== undefined) {
+      return { rpm: agentRpm[requestedName]!, key: `agent-rpm:${requestedName}` };
+    }
+    const atPrefix = agentId.split("@")[0];
+    if (atPrefix && agentRpm[atPrefix] !== undefined) return { rpm: agentRpm[atPrefix]!, key: `agent-rpm:${atPrefix}` };
+    const colonPrefix = agentId.split(":")[0];
+    if (colonPrefix && agentRpm[colonPrefix] !== undefined) {
+      return { rpm: agentRpm[colonPrefix]!, key: `agent-rpm:${colonPrefix}` };
+    }
+  }
+  if (defaultRpm !== undefined) {
+    return { rpm: defaultRpm, key: `rpm:${agentId}` };
+  }
+  return undefined;
+}
+
 export function resolveAgentRpm(
   agentId: string,
   requestedName: string | undefined,
   defaultRpm: number | undefined,
   agentRpm: Readonly<Record<string, number>> | undefined,
 ): number | undefined {
-  if (agentRpm) {
-    if (agentRpm[agentId] !== undefined) return agentRpm[agentId];
-    if (requestedName && agentRpm[requestedName] !== undefined) return agentRpm[requestedName];
-    const colonPrefix = agentId.split(":")[0];
-    if (colonPrefix && agentRpm[colonPrefix] !== undefined) return agentRpm[colonPrefix];
-    const atPrefix = agentId.split("@")[0];
-    if (atPrefix && agentRpm[atPrefix] !== undefined) return agentRpm[atPrefix];
+  return resolveAgentRpmMatch(agentId, requestedName, defaultRpm, agentRpm)?.rpm;
+}
+
+export interface AgentRateLimiterPoolOptions {
+  rpm?: number;
+  agentRpm?: Readonly<Record<string, number>>;
+  clock?: RateLimiterClock;
+}
+
+/**
+ * Maintains one shared RpmRateLimiter per resolved agent key across a run
+ * (for example, across seats and rotated games in a tournament).
+ */
+export class AgentRateLimiterPool {
+  private readonly defaultRpm: number | undefined;
+  private readonly agentRpm: Readonly<Record<string, number>> | undefined;
+  private readonly clock: RateLimiterClock;
+  private readonly limiters = new Map<string, RateLimiter>();
+
+  constructor(options: AgentRateLimiterPoolOptions = {}) {
+    if (options.rpm !== undefined) validateRpm(options.rpm, "--rpm");
+    if (options.agentRpm) {
+      for (const [agentId, value] of Object.entries(options.agentRpm)) {
+        validateRpm(value, `--agent-rpm (${agentId})`);
+      }
+    }
+    this.defaultRpm = options.rpm;
+    this.agentRpm = options.agentRpm;
+    this.clock = options.clock ?? defaultRateLimiterClock;
   }
-  return defaultRpm;
+
+  forAgent(agentId: string, requestedName?: string): RateLimiter | undefined {
+    const resolved = resolveAgentRpmMatch(agentId, requestedName, this.defaultRpm, this.agentRpm);
+    if (!resolved) return undefined;
+    const existing = this.limiters.get(resolved.key);
+    if (existing) return existing;
+    const created = new RpmRateLimiter(resolved.rpm, this.clock);
+    this.limiters.set(resolved.key, created);
+    return created;
+  }
 }
 
 interface QueueEntry {

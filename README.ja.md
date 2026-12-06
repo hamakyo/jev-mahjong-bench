@@ -334,7 +334,7 @@ pnpm dataset:split -- \
 長寿命 Python ブリッジの `startGame`・`step`・`finish` を通じて4人制の `RiichiEnv 0.4.10` を実行します。Decision API（`jev`、`gemini-decision`、`openai-decision`）、汎用LLM（`gpt` や `--models`）、Hybrid（`hybrid`、`hybrid@0.30`、`hybrid:openai-decision@0.75`）、`mortal`、`random` を自由に混在させられます。完全対局プロンプトには各合法手 `{id, type, mjai}` が渡されるため、捨て牌だけでなく鳴き・立直・和了・パス・ツモも選択できます。
 
 ```bash
-# 半荘数を指定して対局
+# 半荘数を指定して対局（任意でエージェント別RPM制御を指定可能）
 pnpm tournament -- \
   --seats jev,gemini-decision,openai-decision,gpt \
   --games 10 \
@@ -343,6 +343,7 @@ pnpm tournament -- \
   --seed 42 \
   --seat-policy rotate \
   --pricing pricing.example.yaml \
+  --agent-rpm gemini-decision=18,openai-decision=120,jev=120 \
   --out results/tournament
 
 # ペア対局：同じ base seed で一意な循環席替えをすべて実行（--games と排他）
@@ -355,6 +356,8 @@ pnpm tournament -- \
   --seat-policy rotate \
   --out results/paired
 ```
+
+**RPM制御（`--rpm` / `--agent-rpm`）**：`tournament` と `tournament:watch` でも `bench` と同じ `--rpm <n>`・`--agent-rpm <agentId=n,...>` 記法を使えます。レートリミッターは席ローテーションや複数局をまたいでトーナメント全体で共有され、局切り替え時の瞬間バーストを防ぎます。待機は各手の `--timeout-ms` や `latencyMs` 計測の前に実行されるため、実応答レイテンシを歪めずタイムアウトも誤発火しません。
 
 **LLM入力とMortal履歴の分離**：完全対局の LLM / Decision API エージェントには現在の公開局面だけの有界な `state`（`state.mjaiEvents` を含まず 16 KiB 上限）を渡し、Mortal には座席ごとの累積 `events` と差分 `newEvents` を渡します。
 
@@ -509,7 +512,7 @@ pnpm benchmark:publish -- --run-id <run-id> --category providers --slug jev-vs-g
 
 | コマンド | オプション |
 | --- | --- |
-| `tournament` | `--seats <list>`（必須）, `--out <dir>`（必須）, `--games <n>`（`1`）または `--paired-runs <n>`（排他）, `--mode <mode>`（`4p-red-half`）, `--rule <tenhou\|majsoul>`（`tenhou`）, `--seed <n>`（`42`）, `--seat-policy <rotate\|fixed>`（`rotate`）, `--timeout-ms <n>`（`60000`）, `--models <path>`, `--pricing <path>`, `--hybrid-primary <id>`, `--hybrid-fallback <id>`, `--hybrid-threshold <n>`, `--mortal-config <path>` |
+| `tournament` | `--seats <list>`（必須）, `--out <dir>`（必須）, `--games <n>`（`1`）または `--paired-runs <n>`（排他）, `--mode <mode>`（`4p-red-half`）, `--rule <tenhou\|majsoul>`（`tenhou`）, `--seed <n>`（`42`）, `--seat-policy <rotate\|fixed>`（`rotate`）, `--timeout-ms <n>`（`60000`）, `--rpm <n>`, `--agent-rpm <spec>`, `--models <path>`, `--pricing <path>`, `--hybrid-primary <id>`, `--hybrid-fallback <id>`, `--hybrid-threshold <n>`, `--mortal-config <path>` |
 | `tournament:watch` | `tournament` の全オプションに加え `--host <host>`（`127.0.0.1`）, `--port <n>`（`3000`、`0` は自動割当）, `--exit-on-complete <true\|false>`（`false`） |
 | `replay:serve` | `--input <dir>`（必須）, `--host <host>`（`127.0.0.1`）, `--port <n>`（`3000`、`0` は自動割当） |
 | `video:export` | `--input <dir>`, `--game-id <id>`, `--out <path>`（必須）, `--from <n>`, `--to <n>`, `--format <mp4\|webm>`（`mp4`）, `--fps <n>`（`30`）, `--speed <n>`（`1`）, `--locale <en\|ja>`（`en`）, `--debug <true\|false>`（`false`） |

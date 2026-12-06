@@ -73,6 +73,10 @@ function normalizeTournament(input: Record<string, unknown>): Record<string, unk
     const value = optionalPath(input[name], name);
     if (value) config[name] = value;
   }
+  const rpm = optionalPositiveNumber(input.rpm, "rpm");
+  if (rpm !== undefined) config.rpm = validateRpm(rpm, "rpm");
+  const agentRpm = optionalAgentRpm(input.agentRpm);
+  if (agentRpm) config.agentRpm = agentRpm;
   return config;
 }
 
@@ -171,6 +175,61 @@ function flags(config: Record<string, unknown>, names: Record<string, string>): 
     result.push(`--${flag}`, Array.isArray(value) ? value.join(",") : String(value));
   }
   return result;
+}
+
+function formatConfigAgentRpm(config: Record<string, unknown>): string | undefined {
+  return config.agentRpm && typeof config.agentRpm === "object" && !Array.isArray(config.agentRpm)
+    ? formatAgentRpm(config.agentRpm as Record<string, number>)
+    : undefined;
+}
+
+export function buildRunCommand(
+  type: RunType,
+  config: Record<string, unknown>,
+  out: string,
+  options: { port?: number } = {},
+): { script: string; args: string[]; liveUrl?: string } {
+  if (type === "tournament") {
+    const port = options.port ?? 0;
+    const agentRpm = formatConfigAgentRpm(config);
+    return {
+      script: "tournament:watch",
+      liveUrl: `http://127.0.0.1:${port}/`,
+      args: [
+        ...flags(config, {
+          seats: "seats", games: "games", pairedRuns: "paired-runs", mode: "mode", rule: "rule", seed: "seed",
+          seatPolicy: "seat-policy", timeoutMs: "timeout-ms", hybridThreshold: "hybrid-threshold",
+          hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models", pricing: "pricing", mortalConfig: "mortal-config",
+          rpm: "rpm",
+        }),
+        ...(agentRpm ? ["--agent-rpm", agentRpm] : []),
+        "--out", out, "--host", "127.0.0.1", "--port", String(port), "--exit-on-complete", "true",
+      ],
+    };
+  }
+  if (type === "benchmark") {
+    const agentRpm = formatConfigAgentRpm(config);
+    return {
+      script: "bench",
+      args: [
+        ...flags(config, {
+          agents: "agents", dataset: "dataset", concurrency: "concurrency", seed: "seed",
+          hybridThreshold: "hybrid-threshold", hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models",
+          pricing: "pricing", mortalConfig: "mortal-config", maxCostUsd: "max-cost-usd", rpm: "rpm",
+        }),
+        ...(config.resume === true ? ["--resume", "true"] : []),
+        ...(agentRpm ? ["--agent-rpm", agentRpm] : []),
+        "--out", out,
+      ],
+    };
+  }
+  return {
+    script: "hybrid:sweep",
+    args: [
+      ...flags(config, { dataset: "dataset", thresholds: "thresholds", cacheIn: "cache-in", hybridPrimary: "hybrid-primary" }),
+      "--out", out,
+    ],
+  };
 }
 
 async function freePort(): Promise<number> {
@@ -333,46 +392,7 @@ export class RunManager {
   }
 
   private async command(run: RunRecord): Promise<{ script: string; args: string[]; liveUrl?: string }> {
-    const out = run.artifactDir;
-    if (run.type === "tournament") {
-      const port = await freePort();
-      return {
-        script: "tournament:watch",
-        liveUrl: `http://127.0.0.1:${port}/`,
-        args: [
-          ...flags(run.config, {
-            seats: "seats", games: "games", pairedRuns: "paired-runs", mode: "mode", rule: "rule", seed: "seed",
-            seatPolicy: "seat-policy", timeoutMs: "timeout-ms", hybridThreshold: "hybrid-threshold",
-            hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models", pricing: "pricing", mortalConfig: "mortal-config",
-          }),
-          "--out", out, "--host", "127.0.0.1", "--port", String(port), "--exit-on-complete", "true",
-        ],
-      };
-    }
-    if (run.type === "benchmark") {
-      const agentRpm = run.config.agentRpm && typeof run.config.agentRpm === "object" && !Array.isArray(run.config.agentRpm)
-        ? formatAgentRpm(run.config.agentRpm as Record<string, number>)
-        : undefined;
-      return {
-        script: "bench",
-        args: [
-          ...flags(run.config, {
-            agents: "agents", dataset: "dataset", concurrency: "concurrency", seed: "seed",
-            hybridThreshold: "hybrid-threshold", hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models",
-            pricing: "pricing", mortalConfig: "mortal-config", maxCostUsd: "max-cost-usd", rpm: "rpm",
-          }),
-          ...(run.config.resume === true ? ["--resume", "true"] : []),
-          ...(agentRpm ? ["--agent-rpm", agentRpm] : []),
-          "--out", out,
-        ],
-      };
-    }
-    return {
-      script: "hybrid:sweep",
-      args: [
-        ...flags(run.config, { dataset: "dataset", thresholds: "thresholds", cacheIn: "cache-in", hybridPrimary: "hybrid-primary" }),
-        "--out", out,
-      ],
-    };
+    const port = run.type === "tournament" ? await freePort() : undefined;
+    return buildRunCommand(run.type, run.config, run.artifactDir, port !== undefined ? { port } : {});
   }
 }

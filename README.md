@@ -334,7 +334,7 @@ pnpm dataset:split -- \
 The long-lived Python bridge exposes `startGame`, `step`, and `finish` over four-player `RiichiEnv 0.4.10`. Any mix of Decision APIs (`jev`, `gemini-decision`, `openai-decision`), generic LLMs (`gpt` or `--models`), Hybrid seats (`hybrid`, `hybrid@0.30`, `hybrid:openai-decision@0.75`), `mortal`, and `random` can sit at the table. Full-game prompts receive every legal `{id, type, mjai}` action, covering calls, riichi, wins, passes, draws, and discards.
 
 ```bash
-# Fixed count of games
+# Fixed count of games (with optional per-agent RPM pacing)
 pnpm tournament -- \
   --seats jev,gemini-decision,openai-decision,gpt \
   --games 10 \
@@ -343,6 +343,7 @@ pnpm tournament -- \
   --seed 42 \
   --seat-policy rotate \
   --pricing pricing.example.yaml \
+  --agent-rpm gemini-decision=18,openai-decision=120,jev=120 \
   --out results/tournament
 
 # Paired benchmark: every unique circular seat rotation per base seed (exclusive with --games)
@@ -355,6 +356,8 @@ pnpm tournament -- \
   --seat-policy rotate \
   --out results/paired
 ```
+
+**Rate-limit pacing (`--rpm` / `--agent-rpm`)**: both `tournament` and `tournament:watch` support the same `--rpm <n>` and `--agent-rpm <agentId=n,...>` syntax as `bench`. One rate limiter per agent is shared across all rotated games in a tournament to prevent cross-game bursts, and pacing waits run before per-move `--timeout-ms` and `latencyMs` measurement so response latency metrics are not distorted and timeouts are not falsely triggered.
 
 **LLM input vs Mortal history separation**: full-game LLM and Decision API agents receive only the bounded current public `state` (never `state.mjaiEvents`, capped at 16 KiB canonical UTF-8 JSON), whereas Mortal receives cumulative per-seat `events` and the incremental `newEvents` suffix.
 
@@ -509,7 +512,7 @@ See [`benchmarks/README.md`](benchmarks/README.md) for naming rules, retention, 
 
 | Command | Flags |
 | --- | --- |
-| `tournament` | `--seats <list>` (required), `--out <dir>` (required), `--games <n>` (`1`) or `--paired-runs <n>` (mutually exclusive), `--mode <mode>` (`4p-red-half`), `--rule <tenhou\|majsoul>` (`tenhou`), `--seed <n>` (`42`), `--seat-policy <rotate\|fixed>` (`rotate`), `--timeout-ms <n>` (`60000`), `--models <path>`, `--pricing <path>`, `--hybrid-primary <id>`, `--hybrid-fallback <id>`, `--hybrid-threshold <n>`, `--mortal-config <path>` |
+| `tournament` | `--seats <list>` (required), `--out <dir>` (required), `--games <n>` (`1`) or `--paired-runs <n>` (mutually exclusive), `--mode <mode>` (`4p-red-half`), `--rule <tenhou\|majsoul>` (`tenhou`), `--seed <n>` (`42`), `--seat-policy <rotate\|fixed>` (`rotate`), `--timeout-ms <n>` (`60000`), `--rpm <n>`, `--agent-rpm <spec>`, `--models <path>`, `--pricing <path>`, `--hybrid-primary <id>`, `--hybrid-fallback <id>`, `--hybrid-threshold <n>`, `--mortal-config <path>` |
 | `tournament:watch` | All `tournament` flags plus `--host <host>` (`127.0.0.1`), `--port <n>` (`3000`; `0` ephemeral), `--exit-on-complete <true\|false>` (`false`) |
 | `replay:serve` | `--input <dir>` (required), `--host <host>` (`127.0.0.1`), `--port <n>` (`3000`; `0` ephemeral) |
 | `video:export` | `--input <dir>`, `--game-id <id>`, `--out <path>` (required), `--from <n>`, `--to <n>`, `--format <mp4\|webm>` (`mp4`), `--fps <n>` (`30`), `--speed <n>` (`1`), `--locale <en\|ja>` (`en`), `--debug <true\|false>` (`false`) |
