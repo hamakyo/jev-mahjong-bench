@@ -143,6 +143,39 @@ pnpm bench -- \
   --out results/decisions-3way
 ```
 
+### Checkpointing, budget guard, and RPM pacing
+
+Decision benchmarks append every completed `(agentId, sampleId)` decision to `<out>/records.jsonl` along with dataset metadata in `<out>/checkpoint.meta.json`.
+
+- `--resume`: reload `<out>/records.jsonl`, skip already-succeeded `(agentId, sampleId)` decisions, retry previously errored rows, tolerate a truncated trailing JSON line, and assemble `report.json` / `report.md` in original dataset order. Dataset mismatches are rejected before execution.
+- `--max-cost-usd <n>` (requires `--pricing <path>`): accumulate estimated USD cost after each decision and stop dispatching new requests once the budget is reached. Completed records and early-stop metadata (`stoppedEarly`, `stopReason: "budget_exceeded"`, `budgetUsd`, `spentUsd`) are written to `report.json` and `report.md`, so you can raise `--max-cost-usd` and continue with `--resume`.
+- `--rpm <n>` and `--agent-rpm <agentId=n,...>`: pace dispatches per agent even when `--concurrency > 1`.
+
+```bash
+# Run with budget cap and per-agent RPM limits
+pnpm bench -- \
+  --agents jev,gemini-decision,openai-decision \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --pricing pricing.example.yaml \
+  --concurrency 4 \
+  --max-cost-usd 1.00 \
+  --rpm 120 \
+  --agent-rpm gemini-decision=1200,openai-decision=500,jev=60 \
+  --out results/decisions-3way
+
+# Resume after interruption or budget stop (with a higher budget)
+pnpm bench -- \
+  --agents jev,gemini-decision,openai-decision \
+  --dataset datasets/tenhou-mortal.jsonl \
+  --pricing pricing.example.yaml \
+  --concurrency 4 \
+  --max-cost-usd 2.50 \
+  --rpm 120 \
+  --agent-rpm gemini-decision=1200,openai-decision=500,jev=60 \
+  --resume \
+  --out results/decisions-3way
+```
+
 ## Dataset format
 
 One JSON object per line:
@@ -220,6 +253,10 @@ Key options (availability depends on the selected command):
 --hybrid-fallback <id> registered model used by hybrid escalation (default: gpt)
 --models <path>       YAML model registry for pluggable providers
 --pricing <path>      pinned YAML pricing snapshot
+--resume              resume benchmark from <out>/records.jsonl (skip succeeded, retry errored)
+--max-cost-usd <n>    stop dispatching new benchmark decisions once estimated USD cost reaches <n> (requires --pricing)
+--rpm <n>             global per-agent requests-per-minute limit for decision benchmarks
+--agent-rpm <spec>    per-agent RPM overrides, e.g. gemini-decision=1200,openai-decision=500,jev=60
 --games <n>           tournament game count (default: 1)
 --paired-runs <n>     paired tournament seed blocks (exclusive with --games)
 --seat-policy <mode>  rotate or fixed (default: rotate)

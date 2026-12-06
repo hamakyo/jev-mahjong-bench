@@ -5,7 +5,9 @@ import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { RunStore, type RunRecord, type RunType } from "./run-store.js";
 import { validateHybridPrimary } from "../agents/hybrid.js";
+import { validateMaxCostUsd } from "../benchmark/budget.js";
 import { DEFAULT_HYBRID_THRESHOLDS } from "../benchmark/hybrid-sweep.js";
+import { formatAgentRpm, parseAgentRpm, validateRpm } from "../benchmark/rate-limit.js";
 
 export interface CreateRunInput {
   type: RunType;
@@ -74,6 +76,32 @@ function normalizeTournament(input: Record<string, unknown>): Record<string, unk
   return config;
 }
 
+function optionalPositiveNumber(value: unknown, name: string): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number`);
+  }
+  return value;
+}
+
+function optionalAgentRpm(value: unknown): Record<string, number> | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "string") return parseAgentRpm(value);
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("agentRpm must be a string (agentId=rpm,...) or an object mapping agent IDs to positive numbers");
+  }
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (!entries.length) return undefined;
+  const result: Record<string, number> = {};
+  for (const [rawKey, rawValue] of entries) {
+    const key = rawKey.trim();
+    if (!key) throw new Error("agentRpm keys must be non-empty strings");
+    if (typeof rawValue !== "number") throw new Error(`agentRpm.${key} must be a positive finite number`);
+    result[key] = validateRpm(rawValue, `agentRpm.${key}`);
+  }
+  return result;
+}
+
 function normalizeBenchmark(input: Record<string, unknown>): Record<string, unknown> {
   const agents = Array.isArray(input.agents)
     ? input.agents.map((value) => stringValue(value, "agents[]"))
@@ -92,6 +120,21 @@ function normalizeBenchmark(input: Record<string, unknown>): Record<string, unkn
     const value = optionalPath(input[name], name);
     if (value) config[name] = value;
   }
+  if (input.resume !== undefined) {
+    if (typeof input.resume !== "boolean") throw new Error("resume must be a boolean");
+    if (input.resume) config.resume = true;
+  }
+  const maxCostUsd = optionalPositiveNumber(input.maxCostUsd, "maxCostUsd");
+  if (maxCostUsd !== undefined) {
+    config.maxCostUsd = validateMaxCostUsd(maxCostUsd, "maxCostUsd");
+    if (!config.pricing) {
+      throw new Error("maxCostUsd requires pricing so decision costs can be calculated");
+    }
+  }
+  const rpm = optionalPositiveNumber(input.rpm, "rpm");
+  if (rpm !== undefined) config.rpm = validateRpm(rpm, "rpm");
+  const agentRpm = optionalAgentRpm(input.agentRpm);
+  if (agentRpm) config.agentRpm = agentRpm;
   return config;
 }
 
@@ -307,14 +350,19 @@ export class RunManager {
       };
     }
     if (run.type === "benchmark") {
+      const agentRpm = run.config.agentRpm && typeof run.config.agentRpm === "object" && !Array.isArray(run.config.agentRpm)
+        ? formatAgentRpm(run.config.agentRpm as Record<string, number>)
+        : undefined;
       return {
         script: "bench",
         args: [
           ...flags(run.config, {
             agents: "agents", dataset: "dataset", concurrency: "concurrency", seed: "seed",
             hybridThreshold: "hybrid-threshold", hybridPrimary: "hybrid-primary", hybridFallback: "hybrid-fallback", models: "models",
-            pricing: "pricing", mortalConfig: "mortal-config",
+            pricing: "pricing", mortalConfig: "mortal-config", maxCostUsd: "max-cost-usd", rpm: "rpm",
           }),
+          ...(run.config.resume === true ? ["--resume", "true"] : []),
+          ...(agentRpm ? ["--agent-rpm", agentRpm] : []),
           "--out", out,
         ],
       };
