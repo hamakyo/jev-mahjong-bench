@@ -131,7 +131,7 @@ GEMINI_DECISION_MODEL=gemini-decision-1
 # GEMINI_DECISIONS_BASE_URL=https://generativelanguage.googleapis.com
 ```
 
-`gemini-decision` calls the Gemini Decisions REST API (`POST /v1beta/decisions`) with `type: "choice"`, and `openai-decision` calls the OpenAI Decisions REST API (`POST /v1/decisions`, default model `gpt-6-luna`) with `type: "choice"`. Both return `action`, per-option `probabilities`, calibrated `confidence`, and `outputTokens: 0`, and short-circuit without calling the API when only one legal action exists. Pricing for `gemini-decision-1` ($0.10 / 1M input tokens, $0 output) and `gpt-6-luna` ($0.10 / 1M input tokens, $0.01 / 1M cached input, $0 output) is included in `pricing.example.yaml`.
+`jev`, `gemini-decision`, and `openai-decision` share a common decision-provider registry (`src/agents/decision-registry.ts`). `gemini-decision` calls the Gemini Decisions REST API (`POST /v1beta/decisions`) with `type: "choice"`, and `openai-decision` calls the OpenAI Decisions REST API (`POST /v1/decisions`, default model `gpt-6-luna`) with `type: "choice"`. All three return `action`, per-option `probabilities`, calibrated `confidence`, `normalizedUsage`, and `providerCalls`, and short-circuit without calling the API when only one legal action exists. Pricing for `gemini-decision-1` ($0.10 / 1M input tokens, $0 output) and `gpt-6-luna` ($0.10 / 1M input tokens, $0.01 / 1M cached input, $0 output) is included in `pricing.example.yaml`; add a `jev:` entry in your `pricing.yaml` to enable `costPerDecisionUsd` and `--max-cost-usd` budget guarding for Jev as well.
 
 Three-provider Decisions comparison (`jev`, `gemini-decision`, `openai-decision`):
 

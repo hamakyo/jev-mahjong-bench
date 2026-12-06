@@ -1,18 +1,14 @@
 import { performance } from "node:perf_hooks";
-import type { MahjongAgent } from "./agent.js";
 import type {
   AgentDecision,
   DecisionSample,
   GameDecisionInput,
   TokenUsage,
 } from "../types.js";
-import { canonicalJson } from "../mjai/tiles.js";
 import { inspectGameDecisionInput } from "../game/input.js";
 import {
   numericProviderCounters,
-  ProviderHttpError,
   requestJson,
-  type HttpAttemptMetadata,
   type HttpRetryOptions,
 } from "../providers/http.js";
 import { createProviderDecisionRequest } from "../providers/prompt.js";
@@ -20,8 +16,26 @@ import {
   ProviderRequestError,
   type NormalizedUsage,
   type ProviderCallRecord,
-  type ProviderErrorCategory,
 } from "../providers/types.js";
+import {
+  asObject,
+  buildDecisionMetadata,
+  buildDecisionProviderCall,
+  buildDiscardDecisionOptions,
+  buildGameDecisionOptions,
+  buildSingleActionShortCircuitDecision,
+  createAbortError,
+  DISCARD_DECISION_INSTRUCTIONS,
+  extractMappedProbabilities,
+  finiteNumber,
+  GAME_DECISION_INSTRUCTIONS,
+  resolveDecisionsEndpoint,
+  validateChoiceString,
+  wrapDecisionError,
+  type DecisionMahjongAgent,
+  type DecisionOption,
+  type DecisionProviderIdentity,
+} from "./decision-common.js";
 
 export const OPENAI_DECISION_AGENT_ID = "openai-decision" as const;
 export const DEFAULT_OPENAI_DECISION_MODEL = "gpt-6-luna" as const;
@@ -49,43 +63,13 @@ interface ParsedOpenAiDecisionResponse {
   usage?: TokenUsage;
 }
 
-function asObject(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
-function finiteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function abortError(): Error {
-  const error = new Error("agent call aborted");
-  error.name = "AbortError";
-  return error;
-}
-
 export function resolveOpenAiDecisionsEndpoint(baseUrl?: string): string {
-  const raw = baseUrl !== undefined
-    ? baseUrl.trim()
-    : (process.env.OPENAI_DECISIONS_BASE_URL?.trim() || DEFAULT_OPENAI_DECISIONS_BASE_URL);
-  if (!raw) throw new Error("OPENAI_DECISIONS_BASE_URL must be a non-empty http(s) URL");
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error("OPENAI_DECISIONS_BASE_URL must be an absolute http(s) URL");
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("OPENAI_DECISIONS_BASE_URL must be an absolute http(s) URL");
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("OPENAI_DECISIONS_BASE_URL must not contain credentials");
-  }
-  const normalized = raw.replace(/\/+$/, "");
-  if (normalized.endsWith("/decisions")) return normalized;
-  if (normalized.endsWith("/v1")) return `${normalized}/decisions`;
-  return `${normalized}/v1/decisions`;
+  return resolveDecisionsEndpoint(
+    baseUrl,
+    "OPENAI_DECISIONS_BASE_URL",
+    DEFAULT_OPENAI_DECISIONS_BASE_URL,
+    "v1",
+  );
 }
 
 function parseUsage(rawUsage: unknown): { normalizedUsage?: NormalizedUsage; usage?: TokenUsage } {
@@ -129,7 +113,7 @@ function parseUsage(rawUsage: unknown): { normalizedUsage?: NormalizedUsage; usa
 
   const normalizedUsage: NormalizedUsage = {
     ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokenAccounting: "inclusive" as const, inputTokens } : {}),
     outputTokens,
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
@@ -167,23 +151,21 @@ function parseDecisionResponse(
   if (answer.type !== undefined && answer.type !== "choice") {
     throw new Error(`OpenAI Decisions response returned unexpected answer type "${String(answer.type)}" for "${questionName}"`);
   }
-  if (typeof answer.choice !== "string" || !answer.choice) {
-    throw new Error(`OpenAI Decisions response is missing choice for "${questionName}"`);
-  }
-  const mappedChoice = optionKeyToActionId.get(answer.choice) ?? answer.choice;
+  const rawChoice = validateChoiceString(
+    answer.choice,
+    `OpenAI Decisions response is missing choice for "${questionName}"`,
+  );
+  const mappedChoice = optionKeyToActionId.get(rawChoice) ?? rawChoice;
 
   let probabilities: Record<string, number> | undefined;
   if (Array.isArray(answer.probabilities)) {
-    const mapped: Record<string, number> = {};
+    const entries: Array<[string, unknown]> = [];
     for (const entry of answer.probabilities) {
       const item = asObject(entry);
       if (!item || typeof item.value !== "string") continue;
-      const probability = finiteNumber(item.probability);
-      if (probability === undefined) continue;
-      const actionId = optionKeyToActionId.get(item.value);
-      if (actionId !== undefined) mapped[actionId] = probability;
+      entries.push([item.value, item.probability]);
     }
-    if (Object.keys(mapped).length) probabilities = mapped;
+    probabilities = extractMappedProbabilities(entries, optionKeyToActionId);
   }
 
   const confidence = finiteNumber(answer.confidence);
@@ -201,19 +183,7 @@ function parseDecisionResponse(
   };
 }
 
-function zeroUsage(): { usage: TokenUsage; normalizedUsage: NormalizedUsage } {
-  return {
-    usage: { inputTokens: 0, outputTokens: 0 },
-    normalizedUsage: {
-      uncachedInputTokens: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-    },
-  };
-}
-
-export class OpenAiDecisionAgent implements MahjongAgent {
+export class OpenAiDecisionAgent implements DecisionMahjongAgent {
   readonly id = OPENAI_DECISION_AGENT_ID;
   readonly model: string;
   readonly endpoint: string;
@@ -233,62 +203,12 @@ export class OpenAiDecisionAgent implements MahjongAgent {
     this.retryOptions = options.retry;
   }
 
-  private buildProviderCall(
-    canonicalInputBytes: number,
-    startedAt: number,
-    metadata: HttpAttemptMetadata,
-    extras: Partial<Pick<ProviderCallRecord, "usage" | "finishReason" | "errorCategory">> = {},
-  ): ProviderCallRecord {
+  private identity(): DecisionProviderIdentity {
     return {
+      agentId: this.id,
       providerId: "openai",
-      modelId: this.id,
       model: this.model,
       endpointFamily: OPENAI_DECISIONS_ENDPOINT_FAMILY,
-      canonicalInputBytes,
-      latencyMs: Math.max(0, performance.now() - startedAt),
-      logicalCallCount: 1,
-      httpAttemptCount: metadata.attempts,
-      retryCount: metadata.retryCount,
-      ...(metadata.requestIds?.length ? { requestIds: [...metadata.requestIds] } : {}),
-      ...(extras.usage ? { usage: extras.usage } : {}),
-      ...(extras.finishReason ? { finishReason: extras.finishReason } : {}),
-      ...(extras.errorCategory ? { errorCategory: extras.errorCategory } : {}),
-    };
-  }
-
-  private shortCircuitDecision(onlyAction: string, canonicalInputBytes: number): AgentDecision {
-    const { usage, normalizedUsage } = zeroUsage();
-    const providerCall: ProviderCallRecord = {
-      providerId: "openai",
-      modelId: this.id,
-      model: this.model,
-      endpointFamily: OPENAI_DECISIONS_ENDPOINT_FAMILY,
-      canonicalInputBytes,
-      latencyMs: 0,
-      logicalCallCount: 1,
-      httpAttemptCount: 0,
-      retryCount: 0,
-      usage: structuredClone(normalizedUsage),
-      finishReason: "short-circuit-single-legal-action",
-    };
-    this.lastProviderCalls = [structuredClone(providerCall)];
-    return {
-      action: onlyAction,
-      probabilities: { [onlyAction]: 1 },
-      confidence: 1,
-      usage,
-      normalizedUsage,
-      providerCalls: [providerCall],
-      metadata: {
-        provider: "openai",
-        providerId: "openai",
-        modelId: this.id,
-        requestedModel: this.model,
-        endpointFamily: OPENAI_DECISIONS_ENDPOINT_FAMILY,
-        canonicalInputBytes,
-        shortCircuited: true,
-        shortCircuitReason: "single-legal-action",
-      },
     };
   }
 
@@ -297,19 +217,27 @@ export class OpenAiDecisionAgent implements MahjongAgent {
     canonicalInputBytes: number,
     questionName: string,
     instructions: string,
-    options: Array<{ actionId: string; description: string }>,
+    options: DecisionOption[],
     signal?: AbortSignal,
   ): Promise<AgentDecision> {
     this.lastProviderCalls = undefined;
-    if (signal?.aborted) throw abortError();
+    if (signal?.aborted) throw createAbortError();
     if (options.length === 0) {
       throw new Error("OpenAI Decision agent requires at least one legal action");
     }
+    const identity = this.identity();
     if (options.length === 1) {
-      return this.shortCircuitDecision(options[0]!.actionId, canonicalInputBytes);
+      const { decision, providerCall } = buildSingleActionShortCircuitDecision(
+        identity,
+        options[0]!.actionId,
+        canonicalInputBytes,
+      );
+      this.lastProviderCalls = [structuredClone(providerCall)];
+      return decision;
     }
     if (options.length > MAX_OPENAI_DECISION_CHOICES) {
-      const call = this.buildProviderCall(
+      const call = buildDecisionProviderCall(
+        identity,
         canonicalInputBytes,
         performance.now(),
         { attempts: 0, retryCount: 0, totalBackoffMs: 0, statuses: [] },
@@ -361,10 +289,10 @@ export class OpenAiDecisionAgent implements MahjongAgent {
         ...(this.retryOptions ? { retry: this.retryOptions } : {}),
         parse: (value) => parseDecisionResponse(value, questionName, optionKeyToActionId),
       });
-      if (signal?.aborted) throw abortError();
+      if (signal?.aborted) throw createAbortError();
 
       const parsed = response.body;
-      const providerCall = this.buildProviderCall(canonicalInputBytes, startedAt, response.metadata, {
+      const providerCall = buildDecisionProviderCall(identity, canonicalInputBytes, startedAt, response.metadata, {
         ...(parsed.normalizedUsage ? { usage: parsed.normalizedUsage } : {}),
         finishReason: "completed",
       });
@@ -377,103 +305,46 @@ export class OpenAiDecisionAgent implements MahjongAgent {
         ...(parsed.usage ? { usage: parsed.usage } : {}),
         ...(parsed.normalizedUsage ? { normalizedUsage: parsed.normalizedUsage } : {}),
         providerCalls: [providerCall],
-        metadata: {
-          provider: "openai",
-          providerId: "openai",
-          modelId: this.id,
-          requestedModel: this.model,
+        metadata: buildDecisionMetadata(identity, canonicalInputBytes, response.metadata, {
           ...(parsed.returnedModel ? { returnedModel: parsed.returnedModel } : {}),
-          endpointFamily: OPENAI_DECISIONS_ENDPOINT_FAMILY,
-          canonicalInputBytes,
-          attempts: response.metadata.attempts,
-          retryCount: response.metadata.retryCount,
-          totalBackoffMs: response.metadata.totalBackoffMs,
-          statuses: [...response.metadata.statuses],
-          ...(response.metadata.requestIds?.length ? { requestIds: [...response.metadata.requestIds] } : {}),
-        },
+        }),
       };
     } catch (error) {
-      const http = error instanceof ProviderHttpError ? error : undefined;
-      const category: ProviderErrorCategory = signal?.aborted ? "aborted" : http?.category ?? "unknown";
-      const metadata: HttpAttemptMetadata = http?.metadata ?? { attempts: 0, retryCount: 0, totalBackoffMs: 0, statuses: [] };
-      const providerCall = this.buildProviderCall(canonicalInputBytes, startedAt, metadata, {
-        errorCategory: category,
-      });
-      this.lastProviderCalls = [structuredClone(providerCall)];
-      const wrapped = new ProviderRequestError(
-        error instanceof Error ? error.message : String(error),
-        providerCall,
-        category,
-        http?.status,
-        http?.code,
-        metadata,
+      const { wrapped, providerCall } = wrapDecisionError(
+        identity,
+        error,
+        canonicalInputBytes,
+        startedAt,
+        signal ? { signal } : {},
       );
-      if (category === "aborted") wrapped.name = "AbortError";
-      Object.assign(wrapped, {
-        metadata: {
-          provider: "openai",
-          providerId: "openai",
-          modelId: this.id,
-          requestedModel: this.model,
-          endpointFamily: OPENAI_DECISIONS_ENDPOINT_FAMILY,
-          canonicalInputBytes,
-          attempts: metadata.attempts,
-          retryCount: metadata.retryCount,
-          totalBackoffMs: metadata.totalBackoffMs,
-          statuses: [...metadata.statuses],
-          ...(metadata.requestIds?.length ? { requestIds: [...metadata.requestIds] } : {}),
-          errorCategory: category,
-          ...(http?.status !== undefined ? { status: http.status } : {}),
-          ...(http?.code ? { code: http.code } : {}),
-        },
-      });
+      this.lastProviderCalls = [structuredClone(providerCall)];
       throw wrapped;
     }
   }
 
   async decide(sample: DecisionSample, signal?: AbortSignal): Promise<AgentDecision> {
-    if (signal?.aborted) throw abortError();
+    if (signal?.aborted) throw createAbortError();
     const request = createProviderDecisionRequest(sample);
-    const seen = new Set<string>();
-    const options: Array<{ actionId: string; description: string }> = [];
-    for (const action of sample.legalActions) {
-      if (seen.has(action)) continue;
-      seen.add(action);
-      options.push({
-        actionId: action,
-        description: `Discard ${action} if it is the best discard for the given state.`,
-      });
-    }
     return this.requestChoice(
       request.canonicalInput,
       request.canonicalInputBytes,
       "discard",
-      "Which legal tile should the player discard now to maximize riichi-mahjong playing strength?",
-      options,
+      DISCARD_DECISION_INSTRUCTIONS,
+      buildDiscardDecisionOptions(sample.legalActions),
       signal,
     );
   }
 
   async decideGame(input: GameDecisionInput, signal?: AbortSignal): Promise<AgentDecision> {
-    if (signal?.aborted) throw abortError();
+    if (signal?.aborted) throw createAbortError();
     inspectGameDecisionInput(input);
     const request = createProviderDecisionRequest(input);
-    const seen = new Set<string>();
-    const options: Array<{ actionId: string; description: string }> = [];
-    for (const action of input.legalActions) {
-      if (seen.has(action.id)) continue;
-      seen.add(action.id);
-      options.push({
-        actionId: action.id,
-        description: `Choose this legal operation: type=${action.type}; MJAI=${canonicalJson(action.mjai)}`,
-      });
-    }
     return this.requestChoice(
       request.canonicalInput,
       request.canonicalInputBytes,
       "gameAction",
-      "Choose exactly one legal MJAI operation for this complete riichi-mahjong turn. The option id is an identifier; use the operation type and MJAI payload to make the decision. It may be a discard, call, riichi, win, draw, abortive draw, pass, or other legal operation.",
-      options,
+      GAME_DECISION_INSTRUCTIONS,
+      buildGameDecisionOptions(input.legalActions),
       signal,
     );
   }

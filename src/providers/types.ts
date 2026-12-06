@@ -14,9 +14,18 @@ export interface ProviderDecisionRequest {
   readonly legalActionIds: readonly string[];
 }
 
+/**
+ * Declares whether `inputTokens` already includes cached/cache-creation tokens
+ * (`"inclusive"`, e.g. OpenAI, OpenAI-compatible, Gemini, Jev) or reports
+ * uncached base input separately from cache counters (`"exclusive"`, e.g. Anthropic).
+ */
+export type InputTokenAccounting = "inclusive" | "exclusive";
+
 export interface NormalizedUsage {
   /** Input tokens billed at the ordinary, uncached input rate. */
   uncachedInputTokens?: number;
+  /** How `inputTokens` relates to cache input counters when `uncachedInputTokens` is omitted. */
+  inputTokenAccounting?: InputTokenAccounting;
   /** Provider-reported total input tokens, when the provider reports one. */
   inputTokens?: number;
   outputTokens?: number;

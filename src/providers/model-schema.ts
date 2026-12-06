@@ -1,3 +1,5 @@
+import { DECISION_AGENT_IDS } from "../agents/decision-registry.js";
+
 export type ProviderKind = "openai" | "anthropic" | "openai-compatible";
 export type CompatibleRequestMode = "json" | "tool";
 export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
@@ -43,6 +45,6 @@ export type ResolvedModelDefinition = ModelDefinition & {
   fingerprint: string;
 };
 
-export const RESERVED_MODEL_IDS = new Set(["random", "jev", "gemini-decision", "openai-decision", "mortal", "gpt", "hybrid"]);
+export const RESERVED_MODEL_IDS = new Set<string>(["random", ...DECISION_AGENT_IDS, "mortal", "gpt", "hybrid"]);
 export const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 

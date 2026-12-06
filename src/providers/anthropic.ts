@@ -53,7 +53,7 @@ function usage(body: AnthropicResponse): NormalizedUsage | undefined {
     && cacheCreationInputTokens === undefined && totalTokens === undefined && !providerReported) return undefined;
   return {
     ...(uncachedInputTokens === undefined ? {} : { uncachedInputTokens }),
-    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(inputTokens === undefined ? {} : { inputTokenAccounting: "exclusive" as const, inputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens }),
     ...(totalTokens === undefined ? {} : { totalTokens }),
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),

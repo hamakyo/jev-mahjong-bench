@@ -4,10 +4,12 @@ import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgents } from "./agents/registry.js";
-import { DEFAULT_GEMINI_DECISION_MODEL, GeminiDecisionAgent } from "./agents/gemini-decision.js";
-import { DEFAULT_OPENAI_DECISION_MODEL, OpenAiDecisionAgent } from "./agents/openai-decision.js";
+import {
+  createDecisionAgent,
+  decisionAgentBenchmarkMetadata,
+  decisionAgentSweepMetadata,
+} from "./agents/decision-registry.js";
 import { GptAgent } from "./agents/gpt.js";
-import { JevAgent } from "./agents/jev.js";
 import { loadMortalConfig } from "./agents/mortal.js";
 import { loadDataset } from "./benchmark/dataset.js";
 import { datasetStats, splitDataset, validateDataset, writeStats } from "./benchmark/dataset-tools.js";
@@ -123,11 +125,14 @@ async function runBench(argv: string[]): Promise<void> {
   const parsedHybrids = agentNames
     .map((agent) => parseHybridAgentSpec(agent))
     .filter((spec): spec is NonNullable<typeof spec> => spec !== undefined);
+  const selectedDecisionIds = [
+    ...agentNames,
+    ...parsedHybrids.map((spec) => spec.primary ?? hybridPrimary),
+  ];
   modelRegistry.validateSelected([
     ...agentNames,
     ...(parsedHybrids.length ? [hybridFallbackModel] : []),
-    ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision") ? ["gemini-decision"] : []),
-    ...(parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision") ? ["openai-decision"] : []),
+    ...new Set(parsedHybrids.map((spec) => spec.primary ?? hybridPrimary)),
   ]);
   const agents = createAgents(agentNames, seed, {
     hybridThreshold,
@@ -168,12 +173,7 @@ async function runBench(argv: string[]): Promise<void> {
         registryModels: modelRegistry.definitionsFor([...agentNames, hybridFallbackModel]),
         hybridPrimary,
         hybridFallbackModel,
-        ...(agentNames.includes("gemini-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "gemini-decision")
-          ? { geminiDecisionModel: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL }
-          : {}),
-        ...(agentNames.includes("openai-decision") || parsedHybrids.some((spec) => (spec.primary ?? hybridPrimary) === "openai-decision")
-          ? { openaiDecisionModel: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL }
-          : {}),
+        ...decisionAgentBenchmarkMetadata(selectedDecisionIds),
         ...(pricing ? { pricingSnapshot: pricing } : {}),
       },
       onProgress: (message) => console.log(message),
@@ -298,20 +298,7 @@ async function runHybridSweep(argv: string[]): Promise<void> {
     ? DEFAULT_HYBRID_PRIMARY
     : validateHybridPrimary(flags["hybrid-primary"]!);
   const models = {
-    jev: hybridPrimary === "gemini-decision"
-      ? {
-        model: process.env.GEMINI_DECISION_MODEL?.trim() || DEFAULT_GEMINI_DECISION_MODEL,
-        reasoningEffort: "default",
-      }
-      : hybridPrimary === "openai-decision"
-        ? {
-          model: process.env.OPENAI_DECISION_MODEL?.trim() || DEFAULT_OPENAI_DECISION_MODEL,
-          reasoningEffort: "default",
-        }
-        : {
-          model: process.env.TYPESAFE_MODEL ?? "system-one",
-          reasoningEffort: process.env.TYPESAFE_REASONING_EFFORT ?? "default",
-        },
+    jev: decisionAgentSweepMetadata(hybridPrimary),
     gpt: {
       model: process.env.OPENAI_MODEL ?? "gpt-5.6-luna",
       reasoningEffort: process.env.OPENAI_REASONING_EFFORT ?? "none",
@@ -336,11 +323,7 @@ async function runHybridSweep(argv: string[]): Promise<void> {
       ...(cost ? { cost } : {}),
     });
   } else {
-    const jev = hybridPrimary === "gemini-decision"
-      ? new GeminiDecisionAgent()
-      : hybridPrimary === "openai-decision"
-        ? new OpenAiDecisionAgent()
-        : new JevAgent();
+    const jev = createDecisionAgent(hybridPrimary);
     const gpt = new GptAgent();
     cache = await collectHybridCalls(samples, { jev, gpt }, { datasetSha256, models });
     result = evaluateHybridThresholds(samples, cache, thresholds, {

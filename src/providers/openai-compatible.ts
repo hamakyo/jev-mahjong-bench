@@ -64,7 +64,7 @@ function usage(body: ChatResponse): NormalizedUsage | undefined {
     && cachedInputTokens === undefined && cacheCreationInputTokens === undefined && reasoningTokens === undefined && !providerReported) return undefined;
   return {
     ...(uncachedInputTokens === undefined ? {} : { uncachedInputTokens }),
-    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(inputTokens === undefined ? {} : { inputTokenAccounting: "inclusive" as const, inputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens }),
     ...(totalTokens === undefined ? {} : { totalTokens }),
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),

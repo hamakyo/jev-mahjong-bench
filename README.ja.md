@@ -114,7 +114,7 @@ GEMINI_DECISION_MODEL=gemini-decision-1
 # GEMINI_DECISIONS_BASE_URL=https://generativelanguage.googleapis.com
 ```
 
-`gemini-decision` は Gemini Decisions API（`POST /v1beta/decisions`、`type: "choice"`）、`openai-decision` は OpenAI Decisions API（`POST /v1/decisions`、既定モデル `gpt-6-luna`、`type: "choice"`）を呼び出し、選択結果・各合法手の確率・確信度・`outputTokens: 0` を返します。合法手が1手だけの局面ではAPIを呼ばず即座にその1手を返します。`pricing.example.yaml` には `gemini-decision-1`（入力 $0.10 / 1M tokens・出力 $0）と `gpt-6-luna`（入力 $0.10 / 1M tokens・キャッシュ入力 $0.01 / 1M tokens・出力 $0）の単価を含めています。
+`jev`・`gemini-decision`・`openai-decision` は共通の DecisionProvider レジストリ（`src/agents/decision-registry.ts`）で管理されます。`gemini-decision` は Gemini Decisions API（`POST /v1beta/decisions`、`type: "choice"`）、`openai-decision` は OpenAI Decisions API（`POST /v1/decisions`、既定モデル `gpt-6-luna`、`type: "choice"`）を呼び出し、3社とも選択結果・各合法手の確率・確信度・`normalizedUsage`・`providerCalls` を返します。合法手が1手だけの局面ではAPIを呼ばず即座にその1手を返します。`pricing.example.yaml` には `gemini-decision-1`（入力 $0.10 / 1M tokens・出力 $0）と `gpt-6-luna`（入力 $0.10 / 1M tokens・キャッシュ入力 $0.01 / 1M tokens・出力 $0）の単価を含めています。`pricing.yaml` に `jev:` 単価を追記すると、Jev でも `costPerDecisionUsd` と `--max-cost-usd` 予算ガードが有効になります。
 
 3社比較（`jev` / `gemini-decision` / `openai-decision`）の例：
 
